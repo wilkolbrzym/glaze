@@ -7,6 +7,8 @@
 #include "glaze/beve/key_traits.hpp"
 #include "glaze/beve/skip.hpp"
 #include "glaze/core/chrono.hpp"
+#include "glaze/core/constraint.hpp"
+#include "glaze/core/filesystem_path.hpp"
 #include "glaze/core/opts.hpp"
 #include "glaze/core/read.hpp"
 #include "glaze/core/reflect.hpp"
@@ -229,88 +231,89 @@ namespace glz
 
          if (tag != header) {
             if constexpr (check_allow_conversions(Opts)) {
-               if constexpr (num_t<T>) {
-                  if ((tag & 0b00000111) != tag::number) {
-                     ctx.error = error_code::syntax_error;
-                     return;
-                  }
+               // char and glaze_enum_t values convert here as well. The tag fixes how many bytes the
+               // value occupies, so reading sizeof(V) bytes under a wider or narrower tag would leave
+               // the cursor inside the value and parse its remaining bytes as whatever comes next.
+               if ((tag & 0b00000111) != tag::number) {
+                  ctx.error = error_code::syntax_error;
+                  return;
+               }
 
-                  auto decode = [&](auto&& i) {
-                     if (size_t(end - it) < sizeof(i)) [[unlikely]] {
-                        ctx.error = error_code::unexpected_end;
-                        return;
-                     }
-                     using I = std::decay_t<decltype(i)>;
-                     std::memcpy(&i, it, sizeof(I));
-                     if constexpr (std::endian::native == std::endian::big && sizeof(I) > 1) {
-                        byteswap_le(i);
-                     }
-                     value = static_cast<V>(i);
-                     it += sizeof(i);
-                  };
+               auto decode = [&](auto&& i) {
+                  if (size_t(end - it) < sizeof(i)) [[unlikely]] {
+                     ctx.error = error_code::unexpected_end;
+                     return;
+                  }
+                  using I = std::decay_t<decltype(i)>;
+                  std::memcpy(&i, it, sizeof(I));
+                  if constexpr (std::endian::native == std::endian::big && sizeof(I) > 1) {
+                     byteswap_le(i);
+                  }
+                  value = static_cast<V>(i);
+                  it += sizeof(i);
+               };
 
-                  switch (tag) {
-                  case tag::f32: {
-                     if constexpr (std::integral<V>) {
-                        // We do not allow cross conversions from floats to integral types
-                        ctx.error = error_code::syntax_error;
-                     }
-                     else {
-                        static_assert(sizeof(float) == 4);
-                        // TODO: use float32_t in C++23
-                        decode(float{});
-                     }
-                     return;
-                  }
-                  case tag::f64: {
-                     if constexpr (std::integral<V>) {
-                        // We do not allow cross conversions from floats to integral types
-                        ctx.error = error_code::syntax_error;
-                     }
-                     else {
-                        static_assert(sizeof(double) == 8);
-                        // TODO: use float64_t in C++23
-                        decode(double{});
-                     }
-                     return;
-                  }
-                  case tag::i8: {
-                     decode(int8_t{});
-                     return;
-                  }
-                  case tag::i16: {
-                     decode(int16_t{});
-                     return;
-                  }
-                  case tag::i32: {
-                     decode(int32_t{});
-                     return;
-                  }
-                  case tag::i64: {
-                     decode(int64_t{});
-                     return;
-                  }
-                  case tag::u8: {
-                     decode(uint8_t{});
-                     return;
-                  }
-                  case tag::u16: {
-                     decode(uint16_t{});
-                     return;
-                  }
-                  case tag::u32: {
-                     decode(uint32_t{});
-                     return;
-                  }
-                  case tag::u64: {
-                     decode(uint64_t{});
-                     return;
-                  }
-                  default: {
+               switch (tag) {
+               case tag::f32: {
+                  if constexpr (!std::floating_point<V>) {
+                     // We do not allow cross conversions from floats to integral or enum types
                      ctx.error = error_code::syntax_error;
-                     return;
                   }
+                  else {
+                     static_assert(sizeof(float) == 4);
+                     // TODO: use float32_t in C++23
+                     decode(float{});
                   }
+                  return;
+               }
+               case tag::f64: {
+                  if constexpr (!std::floating_point<V>) {
+                     // We do not allow cross conversions from floats to integral or enum types
+                     ctx.error = error_code::syntax_error;
+                  }
+                  else {
+                     static_assert(sizeof(double) == 8);
+                     // TODO: use float64_t in C++23
+                     decode(double{});
+                  }
+                  return;
+               }
+               case tag::i8: {
+                  decode(int8_t{});
+                  return;
+               }
+               case tag::i16: {
+                  decode(int16_t{});
+                  return;
+               }
+               case tag::i32: {
+                  decode(int32_t{});
+                  return;
+               }
+               case tag::i64: {
+                  decode(int64_t{});
+                  return;
+               }
+               case tag::u8: {
+                  decode(uint8_t{});
+                  return;
+               }
+               case tag::u16: {
+                  decode(uint16_t{});
+                  return;
+               }
+               case tag::u32: {
+                  decode(uint32_t{});
+                  return;
+               }
+               case tag::u64: {
+                  decode(uint64_t{});
+                  return;
+               }
+               default: {
+                  ctx.error = error_code::syntax_error;
+                  return;
+               }
                }
             }
             else {
@@ -1562,6 +1565,43 @@ namespace glz
       requires(readable_array_t<T> && !emplace_backable<T> && !resizable<T> && emplaceable<T>)
    struct from<BEVE, T> final
    {
+      // A generic array: a count followed by that many individually tagged values
+      template <auto Opts>
+      static void read_generic_array(auto&& value, is_context auto&& ctx, auto&& it, auto end)
+      {
+         using V = range_value_t<std::decay_t<T>>;
+
+         depth_guard guard{ctx};
+         if (!guard) [[unlikely]] {
+            return;
+         }
+
+         ++it;
+         const auto n = int_from_compressed(ctx, it, end);
+         if (bool(ctx.error)) [[unlikely]] {
+            return;
+         }
+
+         // Each element needs at least 1 byte for its tag, so a count larger than the remaining
+         // input cannot be honored. Without this (and the error check in the loop) an element count
+         // of 2^48 in a 3 byte buffer spins for hours on reads that error instantly.
+         if (uint64_t(end - it) < n) [[unlikely]] {
+            ctx.error = error_code::invalid_length;
+            return;
+         }
+
+         value.clear();
+
+         for (size_t i = 0; i < n; ++i) {
+            V v;
+            parse<BEVE>::op<Opts>(v, ctx, it, end);
+            if (bool(ctx.error)) [[unlikely]] {
+               return;
+            }
+            value.emplace(std::move(v));
+         }
+      }
+
       template <auto Opts>
       static void op(auto&& value, is_context auto&& ctx, auto&& it, auto end)
       {
@@ -1571,6 +1611,15 @@ namespace glz
             return;
          }
          const auto tag = uint8_t(*it);
+
+         // Elements that have a typed-array form may also arrive as a generic array of individually tagged
+         // values, which other writers emit, for example for an empty sequence whose element type is not known
+         if constexpr (boolean_like<V> || beve_num_array_t<V> || str_t<V>) {
+            if ((tag & 0b00000'111) == tag::generic_array) {
+               read_generic_array<Opts>(value, ctx, it, end);
+               return;
+            }
+         }
 
          if constexpr (boolean_like<V>) {
             constexpr uint8_t type = uint8_t(3) << 3;
@@ -1685,41 +1734,11 @@ namespace glz
             static_assert(false_v<T>, "TODO");
          }
          else {
-            // generic array
             if ((tag & 0b00000'111) != tag::generic_array) [[unlikely]] {
                ctx.error = error_code::syntax_error;
                return;
             }
-
-            depth_guard guard{ctx};
-            if (!guard) [[unlikely]] {
-               return;
-            }
-
-            ++it;
-            const auto n = int_from_compressed(ctx, it, end);
-            if (bool(ctx.error)) [[unlikely]] {
-               return;
-            }
-
-            // Each element needs at least 1 byte for its tag, so a count larger than the remaining
-            // input cannot be honored. Without this (and the error check in the loop) an element count
-            // of 2^48 in a 3 byte buffer spins for hours on reads that error instantly.
-            if (uint64_t(end - it) < n) [[unlikely]] {
-               ctx.error = error_code::invalid_length;
-               return;
-            }
-
-            value.clear();
-
-            for (size_t i = 0; i < n; ++i) {
-               V v;
-               parse<BEVE>::op<Opts>(v, ctx, it, end);
-               if (bool(ctx.error)) [[unlikely]] {
-                  return;
-               }
-               value.emplace(std::move(v));
-            }
+            read_generic_array<Opts>(value, ctx, it, end);
          }
       }
    };
@@ -1901,6 +1920,66 @@ namespace glz
    template <readable_array_t T>
    struct from<BEVE, T> final
    {
+      // A generic array: a count followed by that many individually tagged values
+      template <auto Opts>
+      static void read_generic_array(auto&& value, is_context auto&& ctx, auto&& it, auto end)
+      {
+         depth_guard guard{ctx};
+         if (!guard) [[unlikely]] {
+            return;
+         }
+
+         ++it;
+         std::conditional_t<check_partial_read(Opts), size_t, const size_t> n = int_from_compressed(ctx, it, end);
+         if (bool(ctx.error)) [[unlikely]] {
+            return;
+         }
+
+         if constexpr (Opts.partial_read) {
+            n = value.size();
+         }
+
+         // Each element needs at least 1 byte for its tag
+         if (uint64_t(end - it) < n) [[unlikely]] {
+            ctx.error = error_code::invalid_length;
+            return;
+         }
+         if constexpr (check_max_array_size(Opts) > 0) {
+            if (n > check_max_array_size(Opts)) [[unlikely]] {
+               ctx.error = error_code::invalid_length;
+               return;
+            }
+         }
+         if constexpr (has_runtime_max_array_size<std::decay_t<decltype(ctx)>>) {
+            if (ctx.max_array_size > 0 && n > ctx.max_array_size) [[unlikely]] {
+               ctx.error = error_code::invalid_length;
+               return;
+            }
+         }
+
+         if constexpr (resizable<T>) {
+            if (exceeds_capacity(value, n, ctx)) [[unlikely]] {
+               return;
+            }
+            value.resize(n);
+
+            if constexpr (check_shrink_to_fit(Opts) && has_shrink_to_fit<T>) {
+               value.shrink_to_fit();
+            }
+         }
+         else {
+            if (n > value.size()) {
+               ctx.error = error_code::syntax_error;
+               return;
+            }
+         }
+
+         auto item_it = value.begin();
+         for (size_t i = 0; i < n; ++i, ++item_it) {
+            parse<BEVE>::op<Opts>(*item_it, ctx, it, end);
+         }
+      }
+
       template <auto Opts>
       static void op(auto&& value, is_context auto&& ctx, auto&& it, auto end)
       {
@@ -1910,6 +1989,15 @@ namespace glz
             return;
          }
          const auto tag = uint8_t(*it);
+
+         // Elements that have a typed-array form may also arrive as a generic array of individually tagged
+         // values, which other writers emit, for example for an empty sequence whose element type is not known
+         if constexpr (boolean_like<V> || beve_num_array_t<V> || str_t<V> || complex_t<V>) {
+            if ((tag & 0b00000'111) == tag::generic_array) {
+               read_generic_array<Opts>(value, ctx, it, end);
+               return;
+            }
+         }
 
          if constexpr (boolean_like<V>) {
             constexpr uint8_t type = uint8_t(3) << 3;
@@ -2096,9 +2184,10 @@ namespace glz
                         return;
                      }
 
-                     for (auto&& x : value) {
+                     auto x_it = value.begin();
+                     for (size_t i = 0; i < count; ++i, ++x_it) {
                         const uint8_t number_tag = tag::number | (numeric_tag & 0b11111000);
-                        parse<BEVE>::op<no_header_on<Opts>()>(x, number_tag, ctx, it, end);
+                        parse<BEVE>::op<no_header_on<Opts>()>(*x_it, number_tag, ctx, it, end);
                      }
                      return;
                   }
@@ -2146,14 +2235,15 @@ namespace glz
                         }
 
                         const uint8_t byte_count = byte_count_lookup[tag >> 5];
-                        prepare(byte_count);
+                        const size_t count = prepare(byte_count);
                         if (bool(ctx.error)) [[unlikely]] {
                            return;
                         }
 
-                        for (auto&& x : value) {
+                        auto x_it = value.begin();
+                        for (size_t i = 0; i < count; ++i, ++x_it) {
                            const uint8_t number_tag = tag::number | (tag & 0b11111000);
-                           parse<BEVE>::op<no_header_on<Opts>()>(x, number_tag, ctx, it, end);
+                           parse<BEVE>::op<no_header_on<Opts>()>(*x_it, number_tag, ctx, it, end);
                         }
                         return;
                      }
@@ -2218,7 +2308,9 @@ namespace glz
                }
             }
             else {
-               for (auto&& x : value) {
+               auto x_it = value.begin();
+               for (size_t i = 0; i < n; ++i, ++x_it) {
+                  auto&& x = *x_it;
                   if (size_t(end - it) < sizeof(V)) [[unlikely]] {
                      ctx.error = error_code::unexpected_end;
                      return;
@@ -2282,8 +2374,16 @@ namespace glz
                   value.shrink_to_fit();
                }
             }
+            else {
+               if (n > value.size()) {
+                  ctx.error = error_code::syntax_error;
+                  return;
+               }
+            }
 
-            for (auto&& x : value) {
+            auto x_it = value.begin();
+            for (size_t i = 0; i < n; ++i, ++x_it) {
+               auto&& x = *x_it;
                const auto length = int_from_compressed(ctx, it, end);
                if (bool(ctx.error)) [[unlikely]] {
                   return;
@@ -2389,7 +2489,9 @@ namespace glz
                }
             }
             else {
-               for (auto&& x : value) {
+               auto x_it = value.begin();
+               for (size_t i = 0; i < n; ++i, ++x_it) {
+                  auto&& x = *x_it;
                   std::memcpy(&x, it, sizeof(V));
                   if constexpr (std::endian::native == std::endian::big && sizeof(X) > 1) {
                      X real_part = x.real();
@@ -2407,54 +2509,7 @@ namespace glz
                ctx.error = error_code::syntax_error;
                return;
             }
-
-            depth_guard guard{ctx};
-            if (!guard) [[unlikely]] {
-               return;
-            }
-
-            ++it;
-            std::conditional_t<check_partial_read(Opts), size_t, const size_t> n = int_from_compressed(ctx, it, end);
-            if (bool(ctx.error)) [[unlikely]] {
-               return;
-            }
-
-            if constexpr (Opts.partial_read) {
-               n = value.size();
-            }
-
-            // Each element needs at least 1 byte for its tag
-            if (uint64_t(end - it) < n) [[unlikely]] {
-               ctx.error = error_code::invalid_length;
-               return;
-            }
-            if constexpr (check_max_array_size(Opts) > 0) {
-               if (n > check_max_array_size(Opts)) [[unlikely]] {
-                  ctx.error = error_code::invalid_length;
-                  return;
-               }
-            }
-            if constexpr (has_runtime_max_array_size<std::decay_t<decltype(ctx)>>) {
-               if (ctx.max_array_size > 0 && n > ctx.max_array_size) [[unlikely]] {
-                  ctx.error = error_code::invalid_length;
-                  return;
-               }
-            }
-
-            if constexpr (resizable<T>) {
-               if (exceeds_capacity(value, n, ctx)) [[unlikely]] {
-                  return;
-               }
-               value.resize(n);
-
-               if constexpr (check_shrink_to_fit(Opts) && has_shrink_to_fit<T>) {
-                  value.shrink_to_fit();
-               }
-            }
-
-            for (auto&& item : value) {
-               parse<BEVE>::op<Opts>(item, ctx, it, end);
-            }
+            read_generic_array<Opts>(value, ctx, it, end);
          }
       }
 
@@ -2524,7 +2579,11 @@ namespace glz
 
          value.clear();
 
-         constexpr uint8_t key_tag = beve_key_traits<Key>::key_tag;
+         // Numeric keys carry no tag of their own: the object header's key type and byte count
+         // (bits 3-7) describe every key. Under allow_conversions those may differ from Key's, so
+         // read each key with the tag the header declares rather than as sizeof(Key) bytes.
+         const uint8_t key_tag = beve_key_traits<Key>::as_number ? uint8_t(tag::number | (tag & 0b111'11'000))
+                                                                 : beve_key_traits<Key>::key_tag;
          for (size_t i = 0; i < n; ++i) {
             if (exceeds_capacity(value, i + 1, ctx)) [[unlikely]] {
                return;
@@ -2662,7 +2721,11 @@ namespace glz
             }
          }
 
-         constexpr uint8_t key_tag = beve_key_traits<Key>::key_tag;
+         // Numeric keys carry no tag of their own: the object header's key type and byte count
+         // (bits 3-7) describe every key. Under allow_conversions those may differ from Key's, so
+         // read each key with the tag the header declares rather than as sizeof(Key) bytes.
+         const uint8_t key_tag = beve_key_traits<Key>::as_number ? uint8_t(tag::number | (tag & 0b111'11'000))
+                                                                 : beve_key_traits<Key>::key_tag;
 
          if constexpr (beve_key_traits<Key>::as_number) {
             Key key{}; // Value-initialize to silence false positive -Wmaybe-uninitialized
@@ -3189,6 +3252,8 @@ namespace glz
                return;
             }
          }
+
+         check_self_constraint<BEVE, Opts>(value, ctx);
       }
    };
 #if defined(_MSC_VER)
@@ -3314,7 +3379,9 @@ namespace glz
          if (bool(ctx.error)) [[unlikely]] {
             return;
          }
-         value = buffer;
+         if (!detail::assign_utf8_path(value, buffer)) [[unlikely]] {
+            ctx.error = error_code::invalid_utf8;
+         }
       }
    };
 

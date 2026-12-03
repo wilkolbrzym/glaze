@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <deque>
 #include <forward_list>
@@ -264,6 +265,223 @@ struct glz::meta<yaml_custom_scalar_struct>
    static constexpr auto value = glz::custom<read_fn, write_fn>;
 };
 
+// glz::custom type whose getter returns a reflectable struct (issue #3057): the writer
+// must lay the custom object out as a block mapping inside a sequence, not as an inline
+// scalar, or the keys after the first lose their indentation.
+struct yaml_custom_block_point
+{
+   double x{};
+   double y{};
+
+   bool operator==(const yaml_custom_block_point&) const = default;
+};
+
+struct yaml_custom_block_point_layout
+{
+   double x{};
+   double y{};
+
+   bool operator==(const yaml_custom_block_point_layout&) const = default;
+};
+
+template <>
+struct glz::meta<yaml_custom_block_point>
+{
+   using T = yaml_custom_block_point;
+   static constexpr auto value = glz::custom<[](T& p, const yaml_custom_block_point_layout& l) { p = {l.x, l.y}; },
+                                             [](const T& p) { return yaml_custom_block_point_layout{p.x, p.y}; }>;
+};
+
+struct yaml_custom_block_doc
+{
+   std::vector<yaml_custom_block_point> points{};
+
+   bool operator==(const yaml_custom_block_doc&) const = default;
+};
+
+// A type that opts into custom_write (supplying its own to<Format,T>) while its glz::meta value is
+// also a glz::custom getter returning an object. Writing it must honor the user's to<Format,T>,
+// not the getter's object shape.
+struct yaml_custom_write_sequence_layout
+{
+   double x{};
+   double y{};
+};
+
+struct yaml_custom_write_sequence
+{
+   double x{};
+   double y{};
+};
+
+template <>
+struct glz::meta<yaml_custom_write_sequence>
+{
+   static constexpr auto value =
+      glz::custom<[](yaml_custom_write_sequence& v, const yaml_custom_write_sequence_layout& o) {
+         v.x = o.x;
+         v.y = o.y;
+      },
+                  [](const yaml_custom_write_sequence& v) { return yaml_custom_write_sequence_layout{v.x, v.y}; }>;
+   static constexpr bool custom_write = true;
+};
+
+namespace glz
+{
+   template <uint32_t Format>
+   struct to<Format, yaml_custom_write_sequence>
+   {
+      template <auto Opts, class B>
+      static void op(auto&&, is_context auto&& ctx, B&& b, auto& ix)
+      {
+         serialize<Format>::template op<Opts>(std::string_view{"USER_TO"}, ctx, b, ix);
+      }
+   };
+}
+
+struct yaml_custom_write_sequence_doc
+{
+   std::vector<yaml_custom_write_sequence> items{};
+};
+
+// custom_write types that the block writers could otherwise lay out themselves: a reflectable struct
+// (taken for an object) and a mimic glaze_value_t (looked through to its member).
+struct yaml_custom_write_reflectable
+{
+   double x{};
+   double y{};
+};
+
+template <>
+struct glz::meta<yaml_custom_write_reflectable>
+{
+   static constexpr bool custom_write = true;
+};
+
+struct yaml_custom_write_mimic
+{
+   double x{};
+};
+
+template <>
+struct glz::meta<yaml_custom_write_mimic>
+{
+   static constexpr auto value = &yaml_custom_write_mimic::x;
+   static constexpr bool custom_write = true;
+};
+
+namespace glz
+{
+   template <uint32_t Format>
+   struct to<Format, yaml_custom_write_reflectable>
+   {
+      template <auto Opts, class B>
+      static void op(auto&&, is_context auto&& ctx, B&& b, auto& ix)
+      {
+         serialize<Format>::template op<Opts>(std::string_view{"USER_TO"}, ctx, b, ix);
+      }
+   };
+
+   template <uint32_t Format>
+   struct to<Format, yaml_custom_write_mimic>
+   {
+      template <auto Opts, class B>
+      static void op(auto&&, is_context auto&& ctx, B&& b, auto& ix)
+      {
+         serialize<Format>::template op<Opts>(std::string_view{"USER_TO"}, ctx, b, ix);
+      }
+   };
+}
+
+// glz::custom types whose getters return a scalar, a container, and a nullable object. Like
+// yaml_custom_block_point, each must be laid out exactly as the type its getter returns.
+struct yaml_custom_scalar_getter
+{
+   int value{};
+
+   bool operator==(const yaml_custom_scalar_getter&) const = default;
+};
+
+template <>
+struct glz::meta<yaml_custom_scalar_getter>
+{
+   using T = yaml_custom_scalar_getter;
+   static constexpr auto value = glz::custom<[](T& s, int v) { s.value = v; }, [](const T& s) { return s.value; }>;
+};
+
+struct yaml_custom_int_list
+{
+   std::vector<int> values{};
+
+   bool operator==(const yaml_custom_int_list&) const = default;
+};
+
+template <>
+struct glz::meta<yaml_custom_int_list>
+{
+   using T = yaml_custom_int_list;
+   static constexpr auto value =
+      glz::custom<[](T& s, const std::vector<int>& v) { s.values = v; }, [](const T& s) { return s.values; }>;
+};
+
+struct yaml_custom_maybe_point
+{
+   std::optional<yaml_custom_block_point_layout> value{};
+
+   bool operator==(const yaml_custom_maybe_point&) const = default;
+};
+
+template <>
+struct glz::meta<yaml_custom_maybe_point>
+{
+   using T = yaml_custom_maybe_point;
+   static constexpr auto value =
+      glz::custom<[](T& s, const std::optional<yaml_custom_block_point_layout>& v) { s.value = v; },
+                  [](const T& s) { return s.value; }>;
+};
+
+// One value of T in every block position: as a member, a map value, and a sequence element, each
+// directly and behind std::optional.
+template <class T>
+struct yaml_block_positions
+{
+   T member{};
+   std::optional<T> optional_member{};
+   std::map<std::string, T> map_value{};
+   std::map<std::string, std::optional<T>> optional_map_value{};
+   std::vector<T> sequence{};
+   std::vector<std::optional<T>> optional_sequence{};
+
+   // Constrained because T may have no operator== (the write-only custom_write types). Unconstrained,
+   // the defaulted body is instantiated under P2996 reflection even though nothing compares them.
+   bool operator==(const yaml_block_positions&) const
+      requires std::equality_comparable<T>
+   = default;
+};
+
+template <class T>
+yaml_block_positions<T> yaml_at_every_block_position(const T& v)
+{
+   return {v, v, {{"k", v}}, {{"k", v}}, {v, v}, {v, std::nullopt, v}};
+}
+
+// Writes `custom` and `plain` -- the same data with each glz::custom type replaced by what its getter
+// returns -- expecting identical YAML, then expects `custom` to read back unchanged.
+template <auto Opts = glz::yaml::yaml_opts{}, class Custom, class Plain>
+void expect_custom_writes_as_resolved(const Custom& custom, const Plain& plain)
+{
+   std::string custom_yaml{};
+   expect(!glz::write<Opts>(custom, custom_yaml));
+   std::string plain_yaml{};
+   expect(!glz::write<Opts>(plain, plain_yaml));
+   expect(custom_yaml == plain_yaml) << "custom:\n" << custom_yaml << "plain:\n" << plain_yaml;
+
+   Custom parsed{};
+   const auto ec = glz::read<Opts>(parsed, custom_yaml);
+   expect(!ec) << glz::format_error(ec, custom_yaml);
+   expect(parsed == custom) << custom_yaml;
+}
+
 // Struct with compile-time skip for YAML
 struct yaml_skip_struct
 {
@@ -341,6 +559,17 @@ struct yaml_multi_empty_arrays_struct
 const glz_test::scratch_directory scratch{"yaml_test"};
 
 suite yaml_write_tests = [] {
+   "write to a C array"_test = [] {
+      simple_struct obj{42, 3.14, "test"};
+      char large[512]{};
+      const auto ec = glz::write_yaml(obj, large);
+      expect(not ec);
+      expect(std::string_view(large, ec.count) == glz::write_yaml(obj).value());
+
+      char small[4]{};
+      expect(glz::write_yaml(obj, small).ec == glz::error_code::buffer_overflow);
+   };
+
    "write_simple_struct"_test = [] {
       simple_struct obj{42, 3.14, "test"};
       std::string buffer;
@@ -2451,6 +2680,269 @@ suite yaml_overwrite_semantics_tests = [] {
 };
 
 // ============================================================
+// Growable containers without resize() (GitHub issue #2991)
+// A fixed-capacity vector grows through emplace_back but has no resize(), so it
+// is emplace_backable but not resizable. Block sequences must append to it like
+// flow sequences do, instead of treating it as a fixed-size std::array.
+// ============================================================
+
+template <class T, size_t N>
+class emplace_only_vector
+{
+  public:
+   using value_type = T;
+   using reference = T&;
+   using const_reference = const T&;
+   using size_type = size_t;
+   using iterator = T*;
+   using const_iterator = const T*;
+
+   T* begin() { return items.data(); }
+   T* end() { return items.data() + count; }
+   const T* begin() const { return items.data(); }
+   const T* end() const { return items.data() + count; }
+   size_t size() const { return count; }
+   bool empty() const { return count == 0; }
+   void clear() { count = 0; }
+
+   template <class... Args>
+   T& emplace_back(Args&&... args)
+   {
+      items[count] = T(std::forward<Args>(args)...);
+      return items[count++];
+   }
+
+  private:
+   std::array<T, N> items{};
+   size_t count{};
+};
+
+template <class T, size_t N>
+std::vector<T> to_vector(const emplace_only_vector<T, N>& c)
+{
+   return {c.begin(), c.end()};
+}
+
+struct emplace_only_holder
+{
+   emplace_only_vector<std::string, 4> sources{};
+};
+
+struct emplace_only_entry
+{
+   uint64_t id{};
+   std::string name{};
+   emplace_only_vector<std::string, 4> sources{};
+};
+
+struct emplace_only_document
+{
+   int version{};
+   std::vector<emplace_only_entry> objects{};
+};
+
+suite yaml_emplace_only_container_tests = [] {
+   using strings = std::vector<std::string>;
+
+   "emplace_only_container_top_level_block_sequence"_test = [] {
+      emplace_only_vector<std::string, 4> c{};
+      const std::string yaml = "- ax\n- az\n";
+      auto ec = glz::read_yaml(c, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(to_vector(c) == strings{"ax", "az"});
+   };
+
+   "emplace_only_container_block_sequence_member"_test = [] {
+      emplace_only_holder h{};
+      const std::string yaml = "sources:\n  - ax\n  - az\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(to_vector(h.sources) == strings{"ax", "az"});
+   };
+
+   "emplace_only_container_flow_sequence_member"_test = [] {
+      emplace_only_holder h{};
+      const std::string yaml = "sources: [ax, az]\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(to_vector(h.sources) == strings{"ax", "az"});
+   };
+
+   "emplace_only_container_block_sequence_overwrites"_test = [] {
+      emplace_only_vector<std::string, 4> c{};
+      c.emplace_back("old");
+      const std::string yaml = "- ax\n- az\n";
+      auto ec = glz::read_yaml(c, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(to_vector(c) == strings{"ax", "az"});
+   };
+
+   // Layout from issue #2991: the container is a member of a struct inside a block sequence.
+   "emplace_only_container_in_sequence_of_structs"_test = [] {
+      emplace_only_document doc{};
+      const std::string yaml = R"(version: 1
+objects:
+  -
+    id: 1
+    name: "one"
+    sources:
+      - "ax"
+      - "az"
+  - id: 2
+    name: "two"
+    sources: ["bx"]
+)";
+      auto ec = glz::read_yaml(doc, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(doc.version == 1);
+      expect(doc.objects.size() == 2u);
+      if (doc.objects.size() == 2u) {
+         expect(doc.objects[0].id == 1u);
+         expect(doc.objects[0].name == "one");
+         expect(to_vector(doc.objects[0].sources) == strings{"ax", "az"});
+         expect(doc.objects[1].id == 2u);
+         expect(to_vector(doc.objects[1].sources) == strings{"bx"});
+      }
+   };
+};
+
+// ============================================================
+// Sequences longer than a fixed-size std::array (GitHub issue #2991)
+// Extra items are an error (exceeded_static_array_size), as in JSON and TOML,
+// for block and flow sequences alike. Previously flow sequences dropped them
+// silently and block sequences stopped early, so the leftover items surfaced as
+// an unrelated error in the enclosing value.
+// ============================================================
+
+struct fixed_array_holder
+{
+   std::array<std::string, 2> sources{};
+   int after{};
+};
+
+struct fixed_array_entry
+{
+   uint64_t id{};
+   std::array<std::string, 2> sources{};
+};
+
+struct fixed_array_document
+{
+   std::vector<fixed_array_entry> objects{};
+   std::array<std::string, 2> names{};
+};
+
+suite yaml_fixed_array_overflow_tests = [] {
+   using pair_t = std::array<std::string, 2>;
+
+   "fixed_array_top_level_block_overflow"_test = [] {
+      std::array<int, 2> arr{};
+      const std::string yaml = "- 1\n- 2\n- 3\n";
+      auto ec = glz::read_yaml(arr, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   "fixed_array_top_level_flow_overflow"_test = [] {
+      std::array<int, 2> arr{};
+      const std::string yaml = "[1, 2, 3]";
+      auto ec = glz::read_yaml(arr, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   // A quoted "]" in the overflow must not be mistaken for the closing bracket.
+   "fixed_array_flow_overflow_with_quoted_bracket"_test = [] {
+      fixed_array_holder h{};
+      const std::string yaml = "sources: [a, b, \"]\"]\nafter: 7\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   "fixed_array_exactly_full_block"_test = [] {
+      std::array<int, 2> arr{};
+      const std::string yaml = "- 1\n- 2\n";
+      auto ec = glz::read_yaml(arr, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(arr == std::array<int, 2>{1, 2});
+   };
+
+   "fixed_array_exactly_full_flow_trailing_comma"_test = [] {
+      std::array<int, 2> arr{};
+      const std::string yaml = "[1, 2,]";
+      auto ec = glz::read_yaml(arr, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(arr == std::array<int, 2>{1, 2});
+   };
+
+   // Fewer items than slots is not an error; the remaining slots keep their values.
+   "fixed_array_block_underfill_keeps_tail"_test = [] {
+      std::array<int, 3> arr{9, 9, 9};
+      const std::string yaml = "- 1\n";
+      auto ec = glz::read_yaml(arr, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(arr == std::array<int, 3>{1, 9, 9});
+   };
+
+   // A full block sequence must still hand the following key back to the enclosing mapping.
+   "fixed_array_full_block_member_then_sibling"_test = [] {
+      fixed_array_holder h{};
+      const std::string yaml = "sources:\n  - a\n  - b\n\n# trailing comment\nafter: 7\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(h.sources == pair_t{"a", "b"});
+      expect(h.after == 7);
+   };
+
+   "fixed_array_block_member_overflow"_test = [] {
+      fixed_array_holder h{};
+      const std::string yaml = "sources:\n  - a\n  - b\n  - c\nafter: 7\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   "fixed_array_flow_member_overflow"_test = [] {
+      fixed_array_holder h{};
+      const std::string yaml = "sources: [a, b, c]\nafter: 7\n";
+      auto ec = glz::read_yaml(h, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   // Layouts from the follow-up report on issue #2991.
+   "fixed_array_overflow_in_sequence_of_structs"_test = [] {
+      fixed_array_document doc{};
+      const std::string yaml =
+         "objects:\n  -\n    id: 1\n    sources:\n      - ax\n      - az\n      - ay\nnames: [x, y]\n";
+      auto ec = glz::read_yaml(doc, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   // Previously reported as missing_key for the key that follows the overflowing sequence.
+   "fixed_array_block_overflow_reports_overflow_not_missing_key"_test = [] {
+      fixed_array_document doc{};
+      constexpr glz::yaml::yaml_opts opts{.error_on_missing_keys = true};
+      const std::string yaml = "names:\n  - x\n  - y\n  - z\nobjects:\n  - id: 1\n    sources: [ax]\n";
+      auto ec = glz::read_yaml<opts>(doc, yaml);
+      expect(ec.ec == glz::error_code::exceeded_static_array_size) << glz::format_error(ec, yaml);
+   };
+
+   "fixed_array_full_in_sequence_of_structs"_test = [] {
+      fixed_array_document doc{};
+      const std::string yaml =
+         "objects:\n  -\n    id: 1\n    sources:\n      - ax\n      - az\n  - id: 2\n    sources: [bx, by]\nnames:\n  "
+         "- x\n  - y\n";
+      auto ec = glz::read_yaml(doc, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(doc.objects.size() == 2u);
+      if (doc.objects.size() == 2u) {
+         expect(doc.objects[0].id == 1u);
+         expect(doc.objects[0].sources == pair_t{"ax", "az"});
+         expect(doc.objects[1].id == 2u);
+         expect(doc.objects[1].sources == pair_t{"bx", "by"});
+      }
+      expect(doc.names == pair_t{"x", "y"});
+   };
+};
+
+// ============================================================
 // Map with Various Key Types
 // ============================================================
 
@@ -3507,6 +3999,120 @@ y: 2.0)";
       expect(bool(ec));
    };
 
+   "type_mismatch_error_at_end_of_input_has_location"_test = [] {
+      // These mismatches are detected at the end of the input. The formatted error should
+      // still give the line, column and context, not only an index (issue #3067).
+      for (const std::string yaml : {"data: 42", "data: \"test\"", "data: [1, 2, 3]", "data: 42\n"}) {
+         nested_struct obj{};
+         auto ec = glz::read_yaml(obj, yaml);
+         expect(bool(ec)) << yaml;
+         const auto message = glz::format_error(ec, yaml);
+         expect(message.starts_with("1:")) << message;
+         expect(message.find("data: ") != std::string::npos) << message;
+      }
+   };
+
+   "type_mismatch_flow_collection_to_string"_test = [] {
+      for (const std::string yaml : {"name: [1, 2, 3]", "name: []", "name: {}", "name: {a: 5}"}) {
+         simple_struct obj{};
+         auto ec = glz::read_yaml(obj, yaml);
+         expect(bool(ec)) << yaml;
+      }
+   };
+
+   "type_mismatch_block_sequence_to_string"_test = [] {
+      for (const std::string yaml : {"name:\n  - 1\n  - 2", "name: - 1", "name: -"}) {
+         simple_struct obj{};
+         auto ec = glz::read_yaml(obj, yaml);
+         expect(bool(ec)) << yaml;
+      }
+   };
+
+   "type_mismatch_explicit_key_to_string"_test = [] {
+      simple_struct obj{};
+      std::string yaml = "name: ? a";
+      auto ec = glz::read_yaml(obj, yaml);
+      expect(bool(ec));
+   };
+
+   "type_mismatch_collection_to_top_level_string"_test = [] {
+      for (const std::string yaml : {"[1, 2]", "- a\n- b", "--- [1]"}) {
+         std::string value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(bool(ec)) << yaml;
+      }
+   };
+
+   "type_mismatch_collection_to_string_element"_test = [] {
+      for (const std::string yaml : {"- [1, 2]\n- x", "- - 1\n- x", "-\n  - 1"}) {
+         std::vector<std::string> vec{};
+         auto ec = glz::read_yaml(vec, yaml);
+         expect(bool(ec)) << yaml;
+      }
+
+      for (const std::string yaml : {"a: [1]", "a:\n  - 1"}) {
+         std::map<std::string, std::string> m{};
+         auto ec = glz::read_yaml(m, yaml);
+         expect(bool(ec)) << yaml;
+      }
+   };
+
+   // "-" and "?" only introduce a collection when whitespace follows, and a bracket or
+   // brace only at the start of the scalar.
+   "plain_string_resembling_collection"_test = [] {
+      for (const std::string text : {"-1", "-x", "?x", "---", "a[1]", "a{b}", "a - b"}) {
+         simple_struct obj{};
+         const std::string yaml = "name: " + text;
+         auto ec = glz::read_yaml(obj, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(obj.name == text) << yaml;
+      }
+   };
+
+   "quoted_string_resembling_collection"_test = [] {
+      for (const std::string text : {"[1, 2, 3]", "{a: 5}", "- 1", "? a", "-"}) {
+         for (const char quote : {'"', '\''}) {
+            simple_struct obj{};
+            const std::string yaml = "name: " + (quote + text + quote);
+            auto ec = glz::read_yaml(obj, yaml);
+            expect(!ec) << glz::format_error(ec, yaml);
+            expect(obj.name == text) << yaml;
+         }
+      }
+   };
+
+   "string_resembling_collection_roundtrip"_test = [] {
+      for (const std::string text : {"[1, 2, 3]", "{}", "- 1", "-", "? a", "- 1\n- 2"}) {
+         std::vector<std::string> original{text, text};
+         std::string yaml{};
+         expect(not glz::write_yaml(original, yaml));
+
+         std::vector<std::string> parsed{};
+         auto ec = glz::read_yaml(parsed, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(parsed == original) << yaml;
+      }
+   };
+
+   "collection_still_selects_variant_alternative"_test = [] {
+      std::variant<std::string, std::vector<int>> value{};
+
+      std::string yaml = "[1, 2, 3]";
+      auto ec = glz::read_yaml(value, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(std::holds_alternative<std::vector<int>>(value));
+
+      yaml = "- 1\n- 2";
+      ec = glz::read_yaml(value, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(std::holds_alternative<std::vector<int>>(value));
+
+      yaml = "-1";
+      ec = glz::read_yaml(value, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(std::holds_alternative<std::string>(value));
+   };
+
    "unclosed_bracket"_test = [] {
       std::vector<int> vec{};
       std::string yaml = "[1, 2, 3";
@@ -4384,6 +4990,108 @@ name: works)";
          expect(data.x == 99);
          expect(data.y == 1.5);
          expect(data.name == "works");
+      }
+   };
+
+   // A continuation line of a plain scalar may begin with "- ": the node already started as
+   // a scalar, so the line folds into it rather than opening a sequence.
+   "plain_scalar_continuation_starting_with_dash"_test = [] {
+      {
+         std::string yaml = "name: foo\n  - bar\nx: 1";
+         simple_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data.name == "foo - bar");
+         expect(data.x == 1);
+      }
+      {
+         std::string yaml = "name: foo\n    - bar\n  - baz\ny: 2.5";
+         simple_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data.name == "foo - bar - baz");
+         expect(data.y == 2.5);
+      }
+      {
+         std::string yaml = "name:\n  foo\n  - bar\nx: 1";
+         simple_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data.name == "foo - bar");
+         expect(data.x == 1);
+      }
+      {
+         std::string yaml = "title: t\ndata:\n  name: foo\n    - bar\n  x: 1\nnumbers: [2]";
+         nested_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data.data.name == "foo - bar");
+         expect(data.data.x == 1);
+         expect(data.numbers == std::vector<int>{2});
+      }
+      {
+         std::string yaml = "a: foo\n  - bar\nb: c";
+         std::map<std::string, std::string> data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data == std::map<std::string, std::string>{{"a", "foo - bar"}, {"b", "c"}});
+      }
+      for (const std::string yaml : {"foo\n- bar", "foo\n  - bar"}) {
+         std::string value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(value == "foo - bar") << yaml;
+      }
+      {
+         std::string yaml = "unknown: foo\n  - bar\nx: 1";
+         simple_struct data{};
+         auto ec = glz::read_yaml<glz::opts{.error_on_unknown_keys = false}>(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data.x == 1);
+      }
+      // Inside a sequence, a dash at the entry's own column still starts the next entry.
+      {
+         std::string yaml = "- foo\n  - bar\n- baz";
+         std::vector<std::string> data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data == std::vector<std::string>{"foo - bar", "baz"});
+      }
+      {
+         std::string yaml = "- foo\n  - bar\n- baz\n- 3";
+         std::tuple<std::string, std::string, int> data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+         expect(data == std::tuple<std::string, std::string, int>{"foo - bar", "baz", 3});
+      }
+   };
+
+   // A "- " line left over after a completed value has no node it can belong to. It must be
+   // rejected rather than ending the read early and dropping the rest of the document.
+   "orphaned_sequence_entry_rejected"_test = [] {
+      for (const std::string yaml :
+           {"name: 'foo'\n  - bar\nx: 1", "name: \"foo\"\n    - bar\nx: 1", "x: 1\n  - 2", "name: foo\n- bar\nx: 1"}) {
+         simple_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(ec.ec == glz::error_code::syntax_error) << yaml;
+      }
+      {
+         std::string yaml = "title: t\ndata:\n  name: 'foo'\n    - bar\n  x: 1\nnumbers: [2]";
+         nested_struct data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(ec.ec == glz::error_code::syntax_error);
+      }
+      {
+         std::string yaml = "a: 'foo'\n  - bar\nb: c";
+         std::map<std::string, std::string> data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(ec.ec == glz::error_code::syntax_error);
+      }
+      {
+         std::string yaml = "- name: 'foo'\n    - bar\n  x: 1\n- name: b";
+         std::vector<simple_struct> data{};
+         auto ec = glz::read_yaml(data, yaml);
+         expect(ec.ec == glz::error_code::syntax_error);
       }
    };
 
@@ -7860,6 +8568,23 @@ suite infinity_nan_tests = [] {
       expect(!rec) << glz::format_error(rec, yaml);
       expect(std::isnan(parsed["val"]));
    };
+
+   // Narrowing a finite double beyond float's range must not produce an infinity, which would be written as null
+   "write_float32_narrowing_beyond_float_range"_test = [] {
+      struct float32_opts : glz::opts
+      {
+         glz::float_precision float_max_write_precision{glz::float_precision::float32};
+      };
+      std::map<std::string, double> original{{"big", 1e100}, {"small", -1e39}};
+      std::string yaml;
+      expect(!glz::write<glz::set_yaml<float32_opts{}>()>(original, yaml));
+      expect(yaml == "big: 1E100\nsmall: -1E39\n") << yaml;
+
+      std::map<std::string, double> parsed;
+      auto rec = glz::read_yaml(parsed, yaml);
+      expect(!rec) << glz::format_error(rec, yaml);
+      expect(parsed == original);
+   };
 };
 
 suite yaml_tag_variant_tests = [] {
@@ -9775,6 +10500,73 @@ suite yaml_custom_write_tests = [] {
       expect(!ec) << glz::format_error(ec, yaml);
       expect(parsed == outer);
    };
+
+   // Issue #3057: every block position lays a glz::custom type out by the type its getter returns.
+   using point = yaml_custom_block_point;
+   using layout = yaml_custom_block_point_layout;
+
+   "yaml_custom_object_sequence"_test = [] {
+      // Each custom object is a compact block mapping: the first key inline after the dash and the
+      // following keys indented to the element's own column. The literal guards against the custom
+      // and plain layouts being broken the same way.
+      const yaml_custom_block_doc doc{{{1, 2}, {3, 4}}};
+      std::string yaml;
+      expect(!glz::write_yaml(doc, yaml));
+      expect(yaml == "points:\n  - x: 1\n    y: 2\n  - x: 3\n    y: 4\n") << yaml;
+      expect_custom_writes_as_resolved(doc, std::map<std::string, std::vector<layout>>{{"points", {{1, 2}, {3, 4}}}});
+   };
+
+   "yaml_custom_write_uses_user_to"_test = [] {
+      // A custom_write type is written by its user to<Format,T> in every block position, never laid
+      // out by its glz::custom getter, its reflected members, or the member its mimic wraps.
+      constexpr std::string_view expected =
+         "member: USER_TO\n"
+         "optional_member: USER_TO\n"
+         "map_value:\n  k: USER_TO\n"
+         "optional_map_value:\n  k: USER_TO\n"
+         "sequence:\n  - USER_TO\n  - USER_TO\n"
+         "optional_sequence:\n  - USER_TO\n  - null\n  - USER_TO\n";
+      const auto expect_user_to = [&](const auto& value) {
+         std::string yaml;
+         expect(!glz::write_yaml(yaml_at_every_block_position(value), yaml));
+         expect(yaml == expected) << yaml;
+      };
+      expect_user_to(yaml_custom_write_sequence{1, 2});
+      expect_user_to(yaml_custom_write_reflectable{1, 2});
+      expect_user_to(yaml_custom_write_mimic{1});
+   };
+
+   "yaml_custom_getter_every_block_position"_test = [] {
+      expect_custom_writes_as_resolved(yaml_at_every_block_position(point{1, 2}),
+                                       yaml_at_every_block_position(layout{1, 2}));
+      expect_custom_writes_as_resolved(yaml_at_every_block_position(yaml_custom_scalar_getter{5}),
+                                       yaml_at_every_block_position(5));
+      expect_custom_writes_as_resolved(yaml_at_every_block_position(yaml_custom_int_list{{1, 2}}),
+                                       yaml_at_every_block_position(std::vector<int>{1, 2}));
+      expect_custom_writes_as_resolved(yaml_at_every_block_position(yaml_custom_int_list{}),
+                                       yaml_at_every_block_position(std::vector<int>{}));
+   };
+
+   "yaml_custom_object_nested_sequence"_test = [] {
+      expect_custom_writes_as_resolved(std::vector<std::vector<point>>{{{1, 2}, {3, 4}}, {{5, 6}}},
+                                       std::vector<std::vector<layout>>{{{1, 2}, {3, 4}}, {{5, 6}}});
+   };
+
+   "yaml_custom_object_map_in_sequence"_test = [] {
+      expect_custom_writes_as_resolved(std::vector<std::map<std::string, point>>{{{"a", {1, 2}}, {"b", {3, 4}}}},
+                                       std::vector<std::map<std::string, layout>>{{{"a", {1, 2}}, {"b", {3, 4}}}});
+   };
+
+   "yaml_custom_nullable_getter_in_sequence"_test = [] {
+      expect_custom_writes_as_resolved(std::vector<yaml_custom_maybe_point>{{layout{1, 2}}, {}},
+                                       std::vector<std::optional<layout>>{layout{1, 2}, std::nullopt});
+   };
+
+   "yaml_custom_object_sequence_indent_width"_test = [] {
+      constexpr glz::yaml::yaml_opts opts{.indent_width = 4};
+      expect_custom_writes_as_resolved<opts>(yaml_custom_block_doc{{{1, 2}, {3, 4}}},
+                                             std::map<std::string, std::vector<layout>>{{"points", {{1, 2}, {3, 4}}}});
+   };
 };
 
 suite yaml_empty_array_tests = [] {
@@ -10208,46 +11000,58 @@ b: hello
    };
 };
 
-suite yaml_error_on_missing_keys_format_error = [] {
-   "format_error_block_missing_b"_test = [] {
-      yaml_missing_keys_two data{};
-      std::string yaml = R"(a: 101
+suite yaml_error_on_missing_keys_format_error =
+   [] {
+      "format_error_block_missing_b"_test =
+         [] {
+            yaml_missing_keys_two data{};
+            std::string yaml = R"(a: 101
 )";
-      auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
-      expect(err.ec == glz::error_code::missing_key);
-      auto msg = glz::format_error(err, yaml);
-      expect(msg == R"(index 7: missing_key b)") << msg;
-   };
+            auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
+            expect(err.ec == glz::error_code::missing_key);
+            auto msg = glz::format_error(err, yaml);
+            expect(msg == R"(1:7: missing_key
+   a: 101
+         ^ b)") << msg;
+         };
 
-   "format_error_block_missing_hello"_test = [] {
-      yaml_missing_keys_three data{};
-      std::string yaml = R"(i: 1
+      "format_error_block_missing_hello"_test = [] {
+         yaml_missing_keys_three data{};
+         std::string yaml = R"(i: 1
 d: 2.0
 )";
-      auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
-      expect(err.ec == glz::error_code::missing_key);
-      auto msg = glz::format_error(err, yaml);
-      expect(msg == R"(index 12: missing_key hello)") << msg;
-   };
+         auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
+         expect(err.ec == glz::error_code::missing_key);
+         auto msg = glz::format_error(err, yaml);
+         expect(msg == R"(2:7: missing_key
+   d: 2.0
+         ^ hello)")
+            << msg;
+      };
 
-   "format_error_flow_missing_b"_test = [] {
-      yaml_missing_keys_two data{};
-      std::string yaml = R"({a: 101})";
-      auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
-      expect(err.ec == glz::error_code::missing_key);
-      auto msg = glz::format_error(err, yaml);
-      expect(msg == R"(index 8: missing_key b)") << msg;
-   };
+      "format_error_flow_missing_b"_test = [] {
+         yaml_missing_keys_two data{};
+         std::string yaml = R"({a: 101})";
+         auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
+         expect(err.ec == glz::error_code::missing_key);
+         auto msg = glz::format_error(err, yaml);
+         expect(msg == R"(1:9: missing_key
+   {a: 101}
+           ^ b)")
+            << msg;
+      };
 
-   "format_error_flow_empty"_test = [] {
-      yaml_missing_keys_two data{};
-      std::string yaml = R"({})";
-      auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
-      expect(err.ec == glz::error_code::missing_key);
-      auto msg = glz::format_error(err, yaml);
-      expect(msg == R"(index 2: missing_key a)") << msg;
+      "format_error_flow_empty"_test = [] {
+         yaml_missing_keys_two data{};
+         std::string yaml = R"({})";
+         auto err = glz::read_yaml<glz::opts{.error_on_missing_keys = true}>(data, yaml);
+         expect(err.ec == glz::error_code::missing_key);
+         auto msg = glz::format_error(err, yaml);
+         expect(msg == R"(1:3: missing_key
+   {}
+     ^ a)") << msg;
+      };
    };
-};
 
 // merge-in-meta YAML roundtrip
 
@@ -11346,6 +12150,11 @@ struct glz::meta<skip_depth_probe>
    static constexpr auto value = object("known", &T::known);
 };
 
+struct yaml_recursive_node
+{
+   std::vector<yaml_recursive_node> c{};
+};
+
 suite recursion_depth_tests = [] {
    "deeply nested flow sequence is bounded"_test = [] {
       const std::string yaml(100000, '[');
@@ -11376,15 +12185,48 @@ suite recursion_depth_tests = [] {
       // limit parses, one level deeper is rejected. The bracket-count-based deep tests above sit far
       // from the boundary and would not catch an off-by-one in the guard. YAML caps lower than the
       // shared limit because a YAML level costs several times the stack a JSON one does.
+      // As in JSON, only collections count: a scalar at the bottom does not cost a level.
       constexpr size_t limit = glz::yaml::max_yaml_recursive_depth;
+      const auto parses = [](const std::string& yaml) {
+         glz::generic value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+      };
+      const auto rejects = [](const std::string& yaml) {
+         glz::generic value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
+      };
+      parses(std::string(limit, '[') + std::string(limit, ']'));
+      parses(std::string(limit, '[') + "1" + std::string(limit, ']'));
+      rejects(std::string(limit + 1, '[') + std::string(limit + 1, ']'));
+      rejects(std::string(limit + 1, '[') + "1" + std::string(limit + 1, ']'));
+      std::string mappings{};
+      for (size_t i = 0; i < limit; ++i) mappings += "{k: ";
+      parses(mappings + "v" + std::string(limit, '}'));
+      rejects("{k: " + mappings + "v" + std::string(limit + 1, '}'));
+   };
+
+   "block sequence nesting at the depth limit boundary"_test = [] {
+      constexpr size_t limit = glz::yaml::max_yaml_recursive_depth;
+      const auto nested = [](const size_t sequences) {
+         std::string yaml{};
+         for (size_t i = 0; i < sequences; ++i) {
+            yaml += std::string(2 * i, ' ');
+            yaml += "-\n";
+         }
+         yaml += std::string(2 * sequences, ' ');
+         yaml += "1\n";
+         return yaml;
+      };
       {
-         const std::string yaml = std::string(limit, '[') + std::string(limit, ']');
+         const std::string yaml = nested(limit);
          glz::generic value{};
          auto ec = glz::read_yaml(value, yaml);
          expect(!ec) << glz::format_error(ec, yaml);
       }
       {
-         const std::string yaml = std::string(limit + 1, '[') + std::string(limit + 1, ']');
+         const std::string yaml = nested(limit + 1);
          glz::generic value{};
          auto ec = glz::read_yaml(value, yaml);
          expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
@@ -11395,8 +12237,8 @@ suite recursion_depth_tests = [] {
       // Block mappings are the expensive shape: every level runs the variant reader's speculative
       // mapping probe, so one level is a chain of large frames rather than a single small one. This
       // is what exhausted the stack before the limit could report itself back when YAML shared the
-      // JSON cap. The innermost scalar is a level of its own, so `limit - 1` mappings is the
-      // deepest document that fits.
+      // JSON cap. The innermost scalar is not a level, so `limit` mappings is the deepest document
+      // that fits.
       constexpr size_t limit = glz::yaml::max_yaml_recursive_depth;
       const auto nested = [](const size_t mappings) {
          std::string yaml{};
@@ -11409,13 +12251,13 @@ suite recursion_depth_tests = [] {
          return yaml;
       };
       {
-         const std::string yaml = nested(limit - 1);
+         const std::string yaml = nested(limit);
          glz::generic value{};
          auto ec = glz::read_yaml(value, yaml);
          expect(!ec) << glz::format_error(ec, yaml);
       }
       {
-         const std::string yaml = nested(limit);
+         const std::string yaml = nested(limit + 1);
          glz::generic value{};
          auto ec = glz::read_yaml(value, yaml);
          expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
@@ -11451,6 +12293,50 @@ suite recursion_depth_tests = [] {
       yaml += "\nknown: 1";
       skip_depth_probe value{};
       auto ec = glz::read_yaml<glz::opts{.error_on_unknown_keys = false}>(value, yaml);
+      expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
+   };
+
+   "deeply nested typed recursion is bounded"_test = [] {
+      // A self-recursive struct never passes through the variant reader, so the sequence and
+      // mapping readers' own depth accounting is all that stops flow nesting from overflowing the
+      // stack.
+      std::string yaml{};
+      for (int i = 0; i < 100000; ++i) yaml += "{c: [";
+      yaml_recursive_node value{};
+      auto ec = glz::read_yaml(value, yaml);
+      expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
+   };
+
+   "typed recursion at the depth limit boundary"_test = [] {
+      // The struct and its vector are a level each, as in JSON.
+      constexpr size_t levels = glz::yaml::max_yaml_recursive_depth / 2;
+      const auto nested = [](const size_t n) {
+         std::string yaml{};
+         for (size_t i = 0; i < n; ++i) yaml += "{c: [";
+         for (size_t i = 0; i < n; ++i) yaml += "]}";
+         return yaml;
+      };
+      {
+         const std::string yaml = nested(levels);
+         yaml_recursive_node value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(!ec) << glz::format_error(ec, yaml);
+      }
+      {
+         const std::string yaml = nested(levels + 1);
+         yaml_recursive_node value{};
+         auto ec = glz::read_yaml(value, yaml);
+         expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
+      }
+   };
+
+   "stacked node properties are bounded"_test = [] {
+      // Each property the variant reader dispatches past re-enters it without opening a collection.
+      std::string yaml{};
+      for (int i = 0; i < 100000; ++i) yaml += "&a ";
+      yaml += "1";
+      glz::generic value{};
+      auto ec = glz::read_yaml(value, yaml);
       expect(ec.ec == glz::error_code::exceeded_max_recursive_depth);
    };
 };
@@ -13245,6 +14131,135 @@ suite yaml_context_reuse = [] {
 
       glz::generic fresh{};
       expect(bool(glz::read_yaml(fresh, refers)));
+   };
+};
+
+// An implicit null in a flow mapping (`{a}` or `{a:}`) is read into a value type that cannot be null
+// by parsing the literal "null", a buffer separate from the document. Run under the document's
+// stream, the nested parse walked back from the literal towards the document's start and read out
+// of bounds (#3008). Whether that lands on unmapped bytes depends on where the two buffers sit, and
+// a document held in a string literal places them close enough for ASan to catch it.
+namespace flow_implicit_null
+{
+   struct nested_map_holder
+   {
+      std::map<std::string, std::map<std::string, std::string>> m{};
+   };
+
+   struct flow_then_block
+   {
+      std::map<std::string, std::string> x{};
+      std::map<std::string, std::string> y{};
+   };
+}
+
+suite yaml_flow_implicit_null_tests = [] {
+   using nested_map = std::map<std::string, std::map<std::string, std::string>>;
+
+   // The reads below only fault when the buffers happen to sit where ASan sees the walk, so the
+   // mechanism that keeps them apart is pinned directly.
+   "scoped_stream isolates a nested buffer and restores the document"_test = [] {
+      const std::string_view document = "a: b\nc: d\n";
+      const std::string_view literal = "null";
+      glz::yaml::yaml_context ctx{};
+      ctx.stream_begin = document.data();
+      const auto memoized = ctx.line_prefix_before(document.data() + 7);
+      expect(memoized.column == 2);
+      const char* const memo_line_begin = ctx.memo_line_begin;
+      const char* const memo_verified_end = ctx.memo_verified_end;
+      const char* const memo_first_content = ctx.memo_first_content;
+      {
+         const glz::yaml::yaml_context::scoped_stream scope{ctx, literal.data()};
+         expect(ctx.stream_begin == literal.data());
+         expect(ctx.memo_line_begin == nullptr);
+         expect(ctx.memo_verified_end == nullptr);
+         expect(ctx.line_prefix_before(literal.data() + 2).column == 2);
+      }
+      expect(ctx.stream_begin == document.data());
+      expect(ctx.memo_line_begin == memo_line_begin);
+      expect(ctx.memo_verified_end == memo_verified_end);
+      expect(ctx.memo_first_content == memo_first_content);
+   };
+
+   "implicit null into a non-nullable map is a syntax error"_test = [] {
+      for (const std::string_view yaml : {"{a}", "{b: {c: d}, a}", "{a:}", "{b: {c: d}, a: }"}) {
+         nested_map m{};
+         const auto ec = glz::read_yaml(m, yaml);
+         expect(ec == glz::error_code::syntax_error) << yaml;
+      }
+   };
+
+   "implicit null in a nested flow mapping on the heap is a syntax error"_test = [] {
+      using namespace flow_implicit_null;
+      nested_map_holder s{};
+      const std::string yaml = "m: {a}\n# ..................................................\n";
+      expect(glz::read_yaml(s, yaml) == glz::error_code::syntax_error);
+   };
+
+   "block parsing after an implicit null still sees the document"_test = [] {
+      using namespace flow_implicit_null;
+      flow_then_block s{};
+      const std::string yaml = "x: {a, b: c}\ny:\n  k: v\n  l: w\n";
+      const auto ec = glz::read_yaml(s, yaml);
+      expect(!ec) << glz::format_error(ec, yaml);
+      expect(s.x.size() == 2u);
+      expect(s.x.contains("a"));
+      expect(s.x["b"] == "c");
+      expect(s.y == std::map<std::string, std::string>{{"k", "v"}, {"l", "w"}});
+   };
+};
+
+struct self_constrained_login
+{
+   std::string username{};
+   std::string password{};
+   std::string confirm_password{};
+};
+
+template <>
+struct glz::meta<self_constrained_login>
+{
+   using T = self_constrained_login;
+   static constexpr auto matching = [](const T& v) {
+      return v.password.size() >= 12 && v.password == v.confirm_password;
+   };
+   static constexpr auto value = object(&T::username, &T::password, &T::confirm_password);
+   static constexpr auto self_constraint = glz::self_constraint<matching, "Passwords must match and be 12+ characters">;
+};
+
+struct self_constrained_signup
+{
+   int id{};
+   self_constrained_login login{};
+};
+
+suite yaml_self_constraint_tests = [] {
+   "self_constraint rejects an object that violates it"_test = [] {
+      const self_constrained_login weak{"eve", "short", "other"};
+      std::string buffer{};
+      expect(not glz::write_yaml(weak, buffer));
+      self_constrained_login out{};
+      const auto ec = glz::read_yaml(out, buffer);
+      expect(ec == glz::error_code::constraint_violated);
+      expect(ec.custom_error_message == "Passwords must match and be 12+ characters");
+   };
+
+   "self_constraint is checked on a nested object"_test = [] {
+      const self_constrained_signup weak{7, {"eve", "short", "other"}};
+      std::string buffer{};
+      expect(not glz::write_yaml(weak, buffer));
+      self_constrained_signup out{};
+      expect(glz::read_yaml(out, buffer) == glz::error_code::constraint_violated);
+   };
+
+   "self_constraint accepts an object that satisfies it"_test = [] {
+      const self_constrained_signup ok{7, {"alice", "correct horse battery", "correct horse battery"}};
+      std::string buffer{};
+      expect(not glz::write_yaml(ok, buffer));
+      self_constrained_signup out{};
+      expect(not glz::read_yaml(out, buffer));
+      expect(out.id == 7);
+      expect(out.login.password == ok.login.password);
    };
 };
 
