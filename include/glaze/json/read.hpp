@@ -14,6 +14,7 @@
 #include "glaze/core/chrono.hpp"
 #include "glaze/core/common.hpp"
 #include "glaze/core/custom_meta.hpp"
+#include "glaze/core/filesystem_path.hpp"
 #include "glaze/core/opts.hpp"
 #include "glaze/core/read.hpp"
 #include "glaze/core/reflect.hpp"
@@ -32,6 +33,14 @@
 #pragma warning(push)
 #pragma warning(disable : 4702)
 #endif
+
+namespace glz::detail
+{
+   // `parse<JSON>::op` checks `const_value_v` and skips a const member instead of reading into it,
+   // so a const member needs no `from<JSON, ...>` and must not be reported as unreadable.
+   template <>
+   inline constexpr bool reader_skips_const<JSON> = true;
+}
 
 namespace glz
 {
@@ -2601,8 +2610,10 @@ namespace glz
             const auto index = decode_hash_with_size<JSON, T, HashInfo, HashInfo.type>::op(
                ctx.scratch.data(), ctx.scratch.data() + ctx.scratch.size(), ctx.scratch.size());
 
+            // The hash narrows a string to one candidate flag but does not reject strings that are not
+            // flag names, so the name itself has to match.
             constexpr auto N = reflect<T>::size;
-            if (index < N) [[likely]] {
+            if (index < N && std::string_view{ctx.scratch} == reflect<T>::keys[index]) [[likely]] {
                visit<N>([&]<size_t I>() { get_member(value, get<I>(reflect<T>::values)) = true; }, index);
             }
             else [[unlikely]] {
@@ -2789,6 +2800,7 @@ namespace glz
       template <auto Options, string_literal tag = "">
       static void op(auto&& value, is_context auto&& ctx, auto&& it, auto end)
       {
+         static_assert(detail::readable_members<JSON, T>, "One of this object's members has no reader for JSON.");
          static constexpr auto num_members = reflect<T>::size;
 
          static constexpr auto Opts = opening_handled_off<ws_handled_off<Options>()>();
@@ -3869,6 +3881,18 @@ namespace glz
       template <auto Options>
       static void read_deduced(auto&& value, is_context auto&& ctx, auto&& it, auto end)
       {
+         // In the reader rather than on the variant, because the choice only exists here: writing such
+         // a variant is unambiguous, and code that only writes one has nothing to fix.
+         using indistinguishable = variant_indistinguishable_alternatives<T>;
+         static_assert(not indistinguishable::found ||
+                          detail::variant_alternatives_are_indistinguishable<T, typename indistinguishable::first,
+                                                                             typename indistinguishable::second>::value,
+                       "Two alternatives of this variant have the same keys holding the same types and no "
+                       "discriminator, so reading JSON into it cannot tell them apart: every read would silently "
+                       "produce the first, whichever was written. Declare `tag` and `ids` in glz::meta for the "
+                       "variant, or remove one of the two. They are the last two template arguments of "
+                       "variant_alternatives_are_indistinguishable in the instantiation backtrace.");
+
          constexpr auto Opts = ws_handled_off<Options>();
          if constexpr (variant_is_auto_deducible<T>()) {
             if constexpr (not check_ws_handled(Options)) {
@@ -4943,7 +4967,9 @@ namespace glz
          if (parse_failed(ctx.error)) [[unlikely]] {
             return;
          }
-         value = ctx.scratch;
+         if (!detail::assign_utf8_path(value, ctx.scratch)) [[unlikely]] {
+            ctx.error = error_code::invalid_utf8;
+         }
       }
    };
 

@@ -102,6 +102,9 @@ add_subdirectory(ostream_buffer_test)
 add_subdirectory(istream_buffer_test)
 add_subdirectory(streaming_view_rejection)
 add_subdirectory(wrapper_rejection)
+add_subdirectory(custom_getter_rejection)
+add_subdirectory(c_string_rejection)
+add_subdirectory(variant_ambiguity_rejection)
 
 # simple_float_test runs exhaustive tests over all 2^32 float values
 # Disabled by default - run via dedicated CI workflow in Release mode
@@ -117,6 +120,7 @@ if(glaze_BUILD_PERFORMANCE_TESTS)
     add_subdirectory(json_performance)
 endif()
 add_subdirectory(json_reflection_test)
+add_subdirectory(diagnostics_test)
 add_subdirectory(json_test)
 
 option(glaze_BUILD_NETWORKING_TESTS "Build networking tests (requires OpenSSL)" ON)

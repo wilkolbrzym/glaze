@@ -1589,6 +1589,7 @@ namespace glz
          requires(check_structs_as_arrays(Opts) == true)
       static void op(auto&& value, is_context auto&& ctx, B&& b, auto& ix)
       {
+         static_assert(detail::writable_members<BEVE, T>, "One of this object's members has no writer for BEVE.");
          if (!ensure_space(ctx, b, ix + 1 + write_padding_bytes)) [[unlikely]] {
             return;
          }
@@ -1629,6 +1630,7 @@ namespace glz
          requires(check_structs_as_arrays(Options) == false)
       static void op(auto&& value, is_context auto&& ctx, B&& b, auto& ix)
       {
+         static_assert(detail::writable_members<BEVE, T>, "One of this object's members has no writer for BEVE.");
          constexpr auto Opts = opening_handled_off<Options>();
 
          [[maybe_unused]] decltype(auto) t = [&]() -> decltype(auto) {
@@ -1986,7 +1988,7 @@ namespace glz
 
    // Write multiple BEVE values to a buffer with delimiters between them
    template <auto Opts = opts{}, class Container, class Buffer>
-      requires output_buffer<Buffer> && readable_array_t<Container>
+      requires(output_buffer<Buffer> && not byte_array_buffer<Buffer> && readable_array_t<Container>)
    [[nodiscard]] error_ctx write_beve_delimited(const Container& values, Buffer& buffer)
    {
       using traits = buffer_traits<std::remove_cvref_t<Buffer>>;
@@ -2018,6 +2020,15 @@ namespace glz
 
       traits::finalize(buffer, ix);
       return {ix, error_code::none, ctx.custom_error_message};
+   }
+
+   // A C array has no members to serialize through; a span over it keeps the extent as the capacity.
+   template <auto Opts = opts{}, class Container, byte_array_buffer Buffer>
+      requires readable_array_t<Container>
+   [[nodiscard]] error_ctx write_beve_delimited(const Container& values, Buffer& buffer)
+   {
+      auto view = std::span{buffer};
+      return write_beve_delimited<Opts>(values, view);
    }
 
    // Write multiple BEVE values to a buffer with delimiters, returning the buffer

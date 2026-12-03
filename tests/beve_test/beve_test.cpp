@@ -8,6 +8,7 @@
 #include <complex>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <list>
 #include <map>
 #include <numbers>
@@ -3007,6 +3008,25 @@ suite beve_to_json_tests = [] {
       expect(json == R"([1,2,3,4,5])") << json;
    };
 
+   "beve_to_json std::vector<bool>"_test = [] {
+      for (const std::vector<bool>& v :
+           {std::vector<bool>{}, std::vector<bool>{true, false, true},
+            std::vector<bool>{true, false, false, true, false, false, true, false, true}}) {
+         std::string buffer{};
+         expect(not glz::write_beve(v, buffer));
+
+         std::string json{};
+         expect(!glz::beve_to_json(buffer, json));
+         expect(json == glz::write_json(v).value()) << json;
+      }
+
+      std::string json{};
+      // three bools with a set padding bit
+      expect(glz::beve_to_json(std::string{"\x1c\x0c\x0d"}, json).ec == glz::error_code::syntax_error);
+      // nine bools need two bytes
+      expect(glz::beve_to_json(std::string{"\x1c\x24\xff"}, json).ec == glz::error_code::unexpected_end);
+   };
+
    "beve_to_json std::vector<std::string>"_test = [] {
       std::vector<std::string> v = {"one", "two", "three"};
       std::string buffer{};
@@ -3158,6 +3178,45 @@ suite filesystem_tests = [] {
       expect(!glz::read_beve(obj, buffer));
       expect(obj.p == "./my_path");
    };
+
+   "non-ASCII path round-trips as UTF-8"_test = [] {
+      const std::filesystem::path latin1{u8"C:/Z\u00FCrich.txt"};
+      const auto latin1_buffer = glz::write_beve(latin1).value_or("error");
+      expect(latin1_buffer.find("\xC3\xBC") != std::string::npos);
+
+      std::filesystem::path latin1_out{};
+      expect(!glz::read_beve(latin1_out, latin1_buffer));
+      expect(latin1_out == latin1);
+
+      const std::filesystem::path supplementary{u8"C:/\U0001F600.txt"};
+      const auto supplementary_buffer = glz::write_beve(supplementary).value_or("error");
+
+      std::filesystem::path supplementary_out{};
+      expect(!glz::read_beve(supplementary_out, supplementary_buffer));
+      expect(supplementary_out == supplementary);
+   };
+
+#ifdef _WIN32
+   "invalid UTF-8 paths report invalid_utf8"_test = [] {
+      const auto make_unpaired = [](wchar_t surrogate) {
+         return std::filesystem::path{std::wstring{L"C:/bad_"} + surrogate};
+      };
+
+      const auto high = glz::write_beve(make_unpaired(wchar_t(0xD800)));
+      expect(!high.has_value());
+      expect(high.error().ec == glz::error_code::invalid_utf8);
+
+      const auto low = glz::write_beve(make_unpaired(wchar_t(0xDC00)));
+      expect(!low.has_value());
+      expect(low.error().ec == glz::error_code::invalid_utf8);
+
+      // the BEVE reader takes the string payload straight from the wire, so the path assignment is
+      // the only thing standing between malformed input and a path built from it
+      const auto malformed = glz::write_beve(std::string{"C:/\xFF.txt"}).value_or("error");
+      std::filesystem::path out{};
+      expect(glz::read_beve(out, malformed) == glz::error_code::invalid_utf8);
+   };
+#endif
 };
 
 struct struct_c_arrays
@@ -3279,6 +3338,17 @@ suite error_outputs = [] {
       auto ec = glz::read_beve(v, buffer);
       expect(ec != glz::error_code::none);
       [[maybe_unused]] auto err = glz::format_error(ec, buffer);
+   };
+
+   "truncated buffer reports only the index"_test = [] {
+      // BEVE is binary, so a formatted error must not print the buffer as a line of text.
+      std::map<std::string, int> value{{"a", 1}, {"b", 2}};
+      auto buffer = glz::write_beve(value).value();
+      buffer.pop_back();
+      auto ec = glz::read_beve(value, buffer);
+      expect(ec.ec == glz::error_code::unexpected_end);
+      const auto err = glz::format_error(ec, buffer);
+      expect(err.starts_with("index ") && err.find('\n') == std::string::npos) << err;
    };
 };
 
@@ -3426,6 +3496,12 @@ suite skip_tests = [] {
    };
 };
 
+struct beve_char_member
+{
+   char c{};
+   int x{};
+};
+
 suite type_conversions = [] {
    "double -> float"_test = [] {
       constexpr double pi64 = std::numbers::pi_v<double>;
@@ -3483,6 +3559,58 @@ suite type_conversions = [] {
       std::map<uint32_t, float> v{};
       expect(!glz::read_beve(v, b));
       expect(v == std::map<uint32_t, float>{{1, 1.1f}, {2, 2.2f}, {3, 3.3f}});
+   };
+
+   "map<uint16_t, int> -> map<uint64_t, int>"_test = [] {
+      std::map<uint16_t, int> input{{1, 2}, {3, 4}};
+      auto b = glz::write_beve(input).value_or("error");
+      std::map<uint64_t, int> v{};
+      expect(!glz::read_beve(v, b));
+      expect(v == std::map<uint64_t, int>{{1, 2}, {3, 4}});
+   };
+
+   "map<int64_t, int> -> map<int8_t, int>"_test = [] {
+      std::map<int64_t, int> input{{-5, 6}, {7, 8}};
+      auto b = glz::write_beve(input).value_or("error");
+      std::map<int8_t, int> v{};
+      expect(!glz::read_beve(v, b));
+      expect(v == std::map<int8_t, int>{{-5, 6}, {7, 8}});
+   };
+
+   "numeric map keys are read at the width the header declares"_test = [] {
+      // Each key of a map<uint8_t, ...> is one byte. Reading four bytes per key took the first three
+      // bytes of the value as the rest of the key and left "evil" as the value.
+      const std::string value = std::string("\0\x02\x10", 3) + "evil";
+      auto b = glz::write_beve(std::map<uint8_t, std::string>{{1, value}}).value_or("error");
+
+      std::map<int32_t, std::string> m{};
+      expect(!glz::read_beve(m, b));
+      expect(m == std::map<int32_t, std::string>{{1, value}});
+
+      std::vector<std::pair<int32_t, std::string>> pairs{};
+      expect(!glz::read_beve(pairs, b));
+      expect(pairs == std::vector<std::pair<int32_t, std::string>>{{1, value}});
+
+      std::map<char, std::string> c{};
+      expect(!glz::read_beve(c, glz::write_beve(std::map<int64_t, std::string>{{65, value}}).value_or("error")));
+      expect(c == std::map<char, std::string>{{'A', value}});
+   };
+
+   "char and enum reads honor the width of a converted tag"_test = [] {
+      // "c" is an i64 whose eight payload bytes hold another entry, "x": 42, ahead of the real "x": 1.
+      // Reading one byte for c parsed the hidden entry as the next key.
+      std::string b{char(glz::tag::object), char(2 << 2)};
+      b += {char(1 << 2), 'c', char(glz::tag::i64)};
+      b += {'A', char(1 << 2), 'x', char(glz::tag::i32), 42, 0, 0, 0}; // the eight bytes of c
+      b += {char(1 << 2), 'x', char(glz::tag::i32), 1, 0, 0, 0};
+      beve_char_member out{};
+      expect(!glz::read_beve(out, b));
+      expect(out.c == 'A');
+      expect(out.x == 1);
+
+      Color color{};
+      expect(!glz::read_beve(color, glz::write_beve(int8_t{2}).value_or("error")));
+      expect(color == Color::Blue);
    };
 };
 
@@ -5482,6 +5610,14 @@ suite delimited_beve_tests = [] {
       expect(!ec);
       expect(result.size() == size_t(5));
       expect(result == values);
+   };
+
+   "write_beve_delimited into a C array"_test = [] {
+      std::vector<int> values{1, 2, 3};
+      char buffer[512]{};
+      const auto ec = glz::write_beve_delimited(values, buffer);
+      expect(not ec);
+      expect(std::string_view(buffer, ec.count) == glz::write_beve_delimited(values).value());
    };
 
    "write_beve_delimited returning string"_test = [] {
@@ -8377,6 +8513,35 @@ suite beve_fully_custom_variant_tests = [] {
    };
 };
 
+struct beve_fixed_args_cmd
+{
+   std::array<std::string, 2> args{};
+   std::string role = "user";
+};
+
+struct beve_dynamic_args_cmd
+{
+   std::vector<std::string> args{};
+   std::string role{};
+};
+
+struct beve_fixed_point
+{
+   int x{};
+};
+
+struct beve_fixed_wide_cmd
+{
+   std::array<int32_t, 2> values{};
+   int16_t tail{};
+};
+
+struct beve_dynamic_narrow_cmd
+{
+   std::vector<int16_t> values{};
+   int16_t tail{};
+};
+
 suite beve_fixed_array_bounds_tests = [] {
    "beve fixed array rejects oversized complex typed array"_test = [] {
       std::vector<std::complex<double>> src(8, std::complex<double>{1.0, 2.0});
@@ -8420,6 +8585,68 @@ suite beve_fixed_array_bounds_tests = [] {
          std::array<bool, 5> dst{};
          expect(not glz::read_beve(dst, buffer));
          expect(src == dst);
+      }
+   };
+
+   "beve fixed array rejects oversized string typed array"_test = [] {
+      std::vector<std::string> src{"a", "b", "c"};
+      std::string buffer{};
+      expect(not glz::write_beve(src, buffer));
+      std::array<std::string, 2> dst{};
+      expect(glz::read_beve(dst, buffer).ec == glz::error_code::syntax_error);
+   };
+
+   "beve fixed array rejects oversized generic array"_test = [] {
+      std::vector<beve_fixed_point> src{{1}, {2}};
+      std::string buffer{};
+      expect(not glz::write_beve(src, buffer));
+      std::array<beve_fixed_point, 1> dst{};
+      expect(glz::read_beve(dst, buffer).ec == glz::error_code::syntax_error);
+   };
+
+   "beve fixed string array does not read a surplus element as the next key"_test = [] {
+      // args declares three strings and the third one spells the next key, so the bytes after it
+      // read as a value for "role" if the reader stops after two elements
+      beve_dynamic_args_cmd src{{"x", "y", "role"}, "admin"};
+      std::string buffer{};
+      expect(not glz::write_beve(src, buffer));
+      const auto pos = buffer.rfind(std::string("\x10role", 5));
+      expect(pos != std::string::npos);
+      buffer.erase(pos, 5);
+
+      beve_fixed_args_cmd dst{};
+      expect(glz::read<glz::opts{.format = glz::BEVE, .null_terminated = false}>(dst, std::string_view{buffer}));
+      expect(dst.role == "user");
+   };
+
+   "beve fixed arrays read only the elements on the wire"_test = [] {
+      {
+         beve_dynamic_args_cmd src{{"guest"}, "user"};
+         std::string buffer{};
+         expect(not glz::write_beve(src, buffer));
+         beve_fixed_args_cmd dst{};
+         expect(not glz::read_beve(dst, buffer));
+         expect(dst.args[0] == "guest");
+         expect(dst.args[1].empty());
+         expect(dst.role == "user");
+      }
+      {
+         beve_dynamic_narrow_cmd src{{7}, 9};
+         std::string buffer{};
+         expect(not glz::write_beve(src, buffer));
+         beve_fixed_wide_cmd dst{};
+         expect(not glz::read_beve(dst, buffer));
+         expect(dst.values == std::array<int32_t, 2>{7, 0});
+         expect(dst.tail == 9);
+      }
+      {
+         std::vector<beve_fixed_point> src{{5}};
+         std::string buffer{};
+         expect(not glz::write_beve(src, buffer));
+         std::array<beve_fixed_point, 2> dst{};
+         expect(not glz::read_beve(dst, buffer));
+         expect(dst[0].x == 5);
+         expect(dst[1].x == 0);
       }
    };
 };
@@ -10080,6 +10307,147 @@ suite beve_packed_bool_tests = [] {
       buffer.pop_back();
       std::bitset<16> truncated{};
       expect(glz::read_beve(truncated, buffer).ec == glz::error_code::unexpected_end);
+   };
+};
+
+struct self_constrained_login
+{
+   std::string username{};
+   std::string password{};
+   std::string confirm_password{};
+};
+
+template <>
+struct glz::meta<self_constrained_login>
+{
+   using T = self_constrained_login;
+   static constexpr auto matching = [](const T& v) {
+      return v.password.size() >= 12 && v.password == v.confirm_password;
+   };
+   static constexpr auto value = object(&T::username, &T::password, &T::confirm_password);
+   static constexpr auto self_constraint = glz::self_constraint<matching, "Passwords must match and be 12+ characters">;
+};
+
+struct self_constrained_signup
+{
+   int id{};
+   self_constrained_login login{};
+};
+
+suite beve_self_constraint_tests = [] {
+   "self_constraint rejects an object that violates it"_test = [] {
+      const self_constrained_login weak{"eve", "short", "other"};
+      std::string buffer{};
+      expect(not glz::write_beve(weak, buffer));
+      self_constrained_login out{};
+      const auto ec = glz::read_beve(out, buffer);
+      expect(ec == glz::error_code::constraint_violated);
+      expect(ec.custom_error_message == "Passwords must match and be 12+ characters");
+   };
+
+   "self_constraint is checked on a nested object"_test = [] {
+      const self_constrained_signup weak{7, {"eve", "short", "other"}};
+      std::string buffer{};
+      expect(not glz::write_beve(weak, buffer));
+      self_constrained_signup out{};
+      expect(glz::read_beve(out, buffer) == glz::error_code::constraint_violated);
+   };
+
+   "self_constraint accepts an object that satisfies it"_test = [] {
+      const self_constrained_signup ok{7, {"alice", "correct horse battery", "correct horse battery"}};
+      std::string buffer{};
+      expect(not glz::write_beve(ok, buffer));
+      self_constrained_signup out{};
+      expect(not glz::read_beve(out, buffer));
+      expect(out.id == 7);
+      expect(out.login.password == ok.login.password);
+   };
+};
+
+// Arrays whose elements have a typed-array form also read the generic-array form
+// (https://github.com/stephenberry/glaze/issues/3120)
+// A tuple is written as a generic array of individually tagged values
+template <class... Ts>
+std::string write_generic_array(const std::tuple<Ts...>& tuple)
+{
+   std::string buffer{};
+   expect(not glz::write_beve(tuple, buffer));
+   expect(uint8_t(buffer[0]) == glz::tag::generic_array);
+   return buffer;
+}
+
+suite generic_array_into_typed_array_elements = [] {
+   "empty generic array"_test = [] {
+      const std::string empty("\x05\x00", 2);
+
+      std::vector<double> d{1.0, 2.0};
+      expect(not glz::read_beve(d, empty));
+      expect(d.empty());
+
+      std::vector<std::complex<double>> c{{1.0, 2.0}};
+      expect(not glz::read_beve(c, empty));
+      expect(c.empty());
+
+      std::vector<bool> b{true};
+      expect(not glz::read_beve(b, empty));
+      expect(b.empty());
+
+      std::vector<std::string> s{"x"};
+      expect(not glz::read_beve(s, empty));
+      expect(s.empty());
+
+      std::set<int32_t> set{1};
+      expect(not glz::read_beve(set, empty));
+      expect(set.empty());
+   };
+
+   "numbers"_test = [] {
+      std::vector<double> v{};
+      expect(not glz::read_beve(v, write_generic_array(std::tuple{1.5, -2.25})));
+      expect(v == std::vector<double>{1.5, -2.25});
+
+      std::array<int32_t, 2> a{};
+      expect(not glz::read_beve(a, write_generic_array(std::tuple{int32_t{7}, int32_t{-8}})));
+      expect(a == std::array<int32_t, 2>{7, -8});
+
+      std::set<uint16_t> set{};
+      expect(not glz::read_beve(set, write_generic_array(std::tuple{uint16_t{3}, uint16_t{1}})));
+      expect(set == std::set<uint16_t>{1, 3});
+   };
+
+   "complex"_test = [] {
+      std::vector<std::complex<double>> v{};
+      expect(not glz::read_beve(
+         v, write_generic_array(std::tuple{std::complex<double>{1.0, -1.0}, std::complex<double>{0.5, 2.0}})));
+      expect(v == std::vector<std::complex<double>>{{1.0, -1.0}, {0.5, 2.0}});
+   };
+
+   "booleans and strings"_test = [] {
+      std::vector<bool> b{};
+      expect(not glz::read_beve(b, write_generic_array(std::tuple{true, false, true})));
+      expect(b == std::vector<bool>{true, false, true});
+
+      std::vector<std::string> s{};
+      expect(not glz::read_beve(s, write_generic_array(std::tuple{std::string{"ab"}, std::string{""}})));
+      expect(s == std::vector<std::string>{"ab", ""});
+
+      std::set<std::string> set{};
+      expect(not glz::read_beve(set, write_generic_array(std::tuple{std::string{"b"}, std::string{"a"}})));
+      expect(set == std::set<std::string>{"a", "b"});
+   };
+
+   "elements must match the element type"_test = [] {
+      std::vector<double> v{};
+      expect(glz::read_beve(v, write_generic_array(std::tuple{1.5, std::string{"x"}})) ==
+             glz::error_code::syntax_error);
+
+      std::vector<std::string> s{};
+      expect(bool(glz::read_beve(s, write_generic_array(std::tuple{std::string{"x"}, 1.5}))));
+   };
+
+   "fixed-size array rejects too many elements"_test = [] {
+      std::array<double, 1> a{};
+      expect(bool(glz::read_beve(a, write_generic_array(std::tuple{1.0, 2.0}))));
    };
 };
 

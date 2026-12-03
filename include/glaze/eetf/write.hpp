@@ -311,10 +311,23 @@ namespace glz
       }
    };
 
+   // The least specialized `to<EETF, ...>`: everything without a writer of its own lands here, so
+   // `write_supported<T, EETF>` is true for every type and a member-level check cannot report
+   // anything for this format. Left as a complete specialization because removing it would change
+   // which error a top-level `write_term` on an unsupported type produces, but it now says why
+   // instead of leaving the dispatcher to report a missing `op`.
    template <class T>
    struct to<EETF, T> final
    {
-      // empty for compilation error if use unsupported value type
+      template <auto Opts>
+      GLZ_ALWAYS_INLINE static void op(auto&&, auto&&...) noexcept
+      {
+         // The EETF writer does not implement `glz::skip`: the member loop above does not consult
+         // `skipped_on_write`, so skip is not offered as a way out here.
+         static_assert(false_v<T>,
+                       "glz::write_term: this type has no EETF writer. Give it a glz::meta "
+                       "specialization or make it reflectable.");
+      }
    };
 
    template <uint8_t layout = glz::eetf::map_layout, write_supported<EETF> T, output_buffer Buffer>
@@ -327,8 +340,14 @@ namespace glz
    template <uint8_t layout = glz::eetf::map_layout, write_supported<EETF> T, raw_buffer Buffer>
    [[nodiscard]] expected<size_t, error_ctx> write_term(T&& value, Buffer&& buffer) noexcept
    {
-      return write<eetf::eetf_opts{.format = EETF, .layout = layout}>(std::forward<T>(value),
-                                                                      std::forward<Buffer>(buffer));
+      // Unpack explicitly: converting error_ctx to expected<size_t> goes through operator bool, which reports
+      // a failed write as success.
+      const auto ec =
+         write<eetf::eetf_opts{.format = EETF, .layout = layout}>(std::forward<T>(value), std::forward<Buffer>(buffer));
+      if (bool(ec)) [[unlikely]] {
+         return unexpected(ec);
+      }
+      return ec.count;
    }
 
    template <write_supported<EETF> T>

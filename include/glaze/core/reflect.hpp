@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 
@@ -712,6 +713,277 @@ namespace glz
          return reflect<T>::keys[I];
       }
    }();
+
+   // =============================================================================================
+   // Diagnostics for object members with no writer or reader for the format being compiled
+   // =============================================================================================
+   //
+   // Without these, a struct with one unsupported member fails from inside the member loop, where the
+   // only clue is `error: incomplete type 'glz::to<10, Opaque>' used in nested name specifier`: an
+   // opaque format id, no member, and a stack of frames around it. The helpers below reduce that to a
+   // single error that names the member, and they cost nothing until a writer or reader is
+   // instantiated for T.
+   //
+   // None of this may move to class scope on `to<Format, T>`: `write_supported` is
+   // `requires { to<Format, T>{}; }`, so an assert in the class body turns that feature probe into a
+   // hard error instead of `false`. The same reasoning is recorded on the variant writers in jsonb and
+   // yaml. Inside the body of `op()` the assert is invisible to the probe, because `op` is a member
+   // template and is therefore only instantiated when the writer or reader actually runs.
+   namespace detail
+   {
+      // Members a format's object writer emits itself, inside its own member loop, instead of
+      // dispatching to `to<Format, M>`. BSON is the case that exists today: a BSON element carries
+      // its type next to its key, and the object writer emits that pair itself for nullable, null
+      // and variant members (`bson_detail::write_member_element`), so `write_supported` is false for
+      // those types even though the format writes them. TOML declares the same thing for members
+      // that are always null, which its writer emits as nothing (see toml/write.hpp).
+      template <uint32_t Format, class M>
+      inline constexpr bool writer_emits_member_inline = false;
+
+      // Whether Format's reader passes over a member declared `const` instead of reading into it.
+      // The readers that do keep `from` in a discarded branch (JSON, BEVE, CBOR and JSONB check
+      // `const_value_v` and skip the value; EETF checks `is_const_v`), so such a member needs no
+      // reader of its own and must not be reported. A format that leaves this false reads through
+      // `from<Format, M>`, and a `const` member's underlying type has none, which is exactly the
+      // error the read side should still report. Specializations live in the format's read header:
+      // include it before asking `detail::readable_members` for that format.
+      template <uint32_t Format>
+      inline constexpr bool reader_skips_const = false;
+
+      // How many members T has, and what each one is, without instantiating `reflect<T>` for a
+      // reflectable type. `reflect<T>` declares `static constexpr auto keys = member_names<V>`, and
+      // deducing `auto` there evaluates the member names, which is work a format that only needs the
+      // member count and types should not do: MSGPACK's reflectable path forwards through `to_tie`,
+      // and its writer needs the names for its keys but the diagnostic should not be what asks for
+      // them.
+      //
+      // The tie is that path's own view of the members, so both answers come from it and match what
+      // `reflect<T>` reports for a type that has linkage.
+      template <class T, bool Reflectable = reflectable<T>>
+      struct member_counter
+      {
+         static constexpr size_t value = reflect<T>::size;
+      };
+
+      template <class T>
+      struct member_counter<T, true>
+      {
+         static constexpr size_t value = glz::tuple_size_v<decltype(to_tie(std::declval<T&>()))>;
+      };
+
+      template <class T>
+      consteval size_t member_count()
+      {
+         return member_counter<T>::value;
+      }
+
+      template <class T, size_t I, bool Reflectable = reflectable<T>>
+      struct member_type
+      {
+         using type = refl_t<T, I>;
+      };
+
+      // `reflect<T>::type<I>` for a reflectable type is exactly this expression
+      template <class T, size_t I>
+      struct member_type<T, I, true>
+      {
+         using type = member_t<std::remove_cvref_t<T>, decltype(get<I>(to_tie(std::declval<T&>())))>;
+      };
+
+      template <class T, size_t I>
+      using member_type_t = std::remove_cvref_t<typename member_type<T, I>::type>;
+
+      // Whether the member at index I is written/read as usual for Format, or the operation skips it
+      // by design. A member skipped by design must not be diagnosed: `meta::skip` exists so that a
+      // field whose type has no `to`/`from` can sit in a struct without breaking it, and writers only
+      // emit function pointers when write_function_pointers is on.
+      //
+      // Which formats pass function pointers over is not uniform, and it depends on
+      // `write_function_pointers`: with the default options the object writers consult
+      // `skipped_on_write`, which drops both kinds, while CSV's column writer does not, and a format
+      // may handle them itself once the option is on. The exemption below is therefore the lenient
+      // direction -- such a member is never *reported* here, which is not the same as being writable
+      // everywhere.
+      //
+      // The order of the questions is not free. Each one below the first is only reached when the
+      // ones above it are false, so the cheap and common answers come first and the ones that cost a
+      // template instantiation -- `skipped_by_meta`, which is only asked of a type that has a meta to
+      // ask, and the format's own exemption, which is only asked of a member no format claims to
+      // write -- are not instantiated for members that are simply fine. The exemption is reached
+      // through `if constexpr` rather than `||` for that reason: `||` would still instantiate its
+      // right operand for a member that is already writable.
+      //
+      // Whether a member of type M has a writer or reader for Format. This deliberately does not use
+      // `write_supported`/`read_supported`: those concepts also require the format to accept M as a
+      // whole top-level value (`top_level_supported`), and BSON restricts that to documents. A member
+      // is written by the object writer, not by the top-level entry point, so a scalar member is fine
+      // even though `write_bson(3)` is not. Asking the top-level concept here rejected every BSON
+      // member of a type that is not itself a document.
+      template <class M, uint32_t Format>
+      concept member_writable = requires { to<Format, std::remove_cvref_t<M>>{}; };
+
+      template <class M, uint32_t Format>
+      concept member_readable = requires { from<Format, std::remove_cvref_t<M>>{}; };
+
+      // The question is about the member's own type. A member whose type *contains* a type with no
+      // writer -- `std::vector<Opaque>`, `std::optional<Opaque>` -- answers true here, because
+      // `to<Format, ...>` for the container exists, and the failure then comes from inside that
+      // container's own op(), with the message this check was written to replace. Reporting it would
+      // mean instantiating the container's writer to find out, which is the cost the check exists to
+      // avoid.
+      template <operation Op, uint32_t Format, class T, size_t I>
+      consteval bool member_supported()
+      {
+         // The declared type is kept, rather than `member_type_t`, because the const qualification is
+         // load bearing on the read side: a `const` member has no `from` for its underlying type, but
+         // a reader that sets `reader_skips_const` passes over it without asking for one.
+         using Declared = typename member_type<T, I>::type;
+         using M = std::remove_cvref_t<Declared>;
+         if constexpr (always_skipped<M> || is_any_function_ptr<M>) {
+            return true;
+         }
+         else {
+            if constexpr (meta_has_skip<std::remove_cvref_t<T>>) {
+               if (skipped_by_meta<T, I, Op>) {
+                  return true;
+               }
+            }
+            if constexpr (Op == operation::serialize) {
+               if constexpr (member_writable<M, Format>) {
+                  return true;
+               }
+               else {
+                  return writer_emits_member_inline<Format, M>;
+               }
+            }
+            else if constexpr (reader_skips_const<Format> &&
+                               std::is_const_v<std::remove_pointer_t<std::remove_reference_t<Declared>>>) {
+               return true;
+            }
+            else {
+               return member_readable<M, Format>;
+            }
+         }
+      }
+
+      // The key the member is written under and the name of its type, both as template arguments so
+      // that the instantiation trace below can print them. The key comes from the member names, the
+      // same `reflect<T>::keys` every keyed writer asks for, so a report does not require anything
+      // the format does not already need; the type name comes from `type_name`, which the pre-C++26
+      // implementation derives from a function signature.
+      template <class T, size_t I>
+      inline constexpr auto member_key_of = string_literal_from_view<key_name_v<I, T>.size()>(key_name_v<I, T>);
+
+      template <class T, size_t I>
+      inline constexpr auto member_type_of =
+         string_literal_from_view<type_name<member_type_t<T, I>>.size()>(type_name<member_type_t<T, I>>);
+
+      // Names for the report below that stay well formed when there is no member at I. A discarded
+      // branch may still have its template-id substituted (MSVC does), and the branch that reports
+      // nothing still names index 0, which does not exist for a type with no members. The
+      // placeholders are ordinary `glz::string_literal`s, so the substituted report is harmless.
+      template <class T, size_t I>
+      consteval auto member_key_at()
+      {
+         if constexpr (I < member_count<T>()) {
+            return member_key_of<T, I>;
+         }
+         else {
+            return glz::string_literal<1>{""};
+         }
+      }
+
+      template <class T, size_t I>
+      consteval auto member_type_at()
+      {
+         if constexpr (I < member_count<T>()) {
+            return member_type_of<T, I>;
+         }
+         else {
+            return glz::string_literal<2>{"?"};
+         }
+      }
+
+      // Instantiating one of these reports the error, and every template argument is load bearing: the
+      // compiler prints them in the instantiation trace, and that trace is what names the member.
+      // `unsupported_writer<outer_t, 10, 1, glz::string_literal<2>{"o"}, glz::string_literal<7>{"Opaque"}>`
+      // reads as: object `outer_t`, format 10 (JSON), member 1 of `glz::reflect<T>`, key `o`, type
+      // `Opaque`.
+      //
+      // The key and the type are arguments rather than defaults for that reason: MSVC substitutes the
+      // defaults of a template-id that appears in a branch it does not take, and there they would be
+      // asked for the member at index `I` of a type whose members stop before it.
+      template <class T, uint32_t Format, size_t I, auto Key, auto Type>
+      struct unsupported_writer
+      {
+         static_assert(member_supported<operation::serialize, Format, T, I>(),
+                       "glz::to<Format, T>: one of this object's members has no writer for this format. "
+                       "The glz::detail::unsupported_writer specialization in the trace above names it: "
+                       "after the object come the format id and the member's index in glz::reflect<T>, "
+                       "then the member's key and the name of its type. Give that type a glz::meta "
+                       "specialization, make it reflectable, or, where the format supports skipping, "
+                       "exclude the member with glz::skip.");
+         static constexpr bool value = true;
+      };
+
+      template <class T, uint32_t Format, size_t I, auto Key, auto Type>
+      struct unsupported_reader
+      {
+         static_assert(member_supported<operation::parse, Format, T, I>(),
+                       "glz::from<Format, T>: one of this object's members has no reader for this format. "
+                       "The glz::detail::unsupported_reader specialization in the trace above names it: "
+                       "after the object come the format id and the member's index in glz::reflect<T>, "
+                       "then the member's key and the name of its type. Give that type a glz::meta "
+                       "specialization, make it reflectable, or, where the format supports skipping, "
+                       "exclude the member with glz::skip.");
+         static constexpr bool value = true;
+      };
+
+      // Index of the first member with no support, or the member count when there is none. Kept
+      // separate from the reporting below because a member count is not a member: the branch that
+      // does not report still names the report, and reporting the member at the member count would
+      // name the wrong member even where the fallback names keep the template-id well formed.
+      template <operation Op, uint32_t Format, class T>
+      inline constexpr size_t first_unsupported_member = [] {
+         constexpr size_t N = member_count<T>();
+         size_t first{N};
+         [&]<size_t... I>(std::index_sequence<I...>) {
+            ((member_supported<Op, Format, T, I>() ? void() : (void)(first = first < I ? first : I)), ...);
+         }(std::make_index_sequence<N>{});
+         return first;
+      }();
+
+      // True when every member is supported. Only the branch that reports instantiates the report,
+      // and so the error.
+      template <operation Op, uint32_t Format, class T>
+      inline constexpr bool object_members_supported = [] {
+         constexpr size_t bad = first_unsupported_member<Op, Format, T>;
+         // `at` names the member the report is about. When nothing is unsupported this branch is not
+         // taken, but a compiler may still substitute a template-id that appears in it (MSVC does).
+         // Index 0 is used then, and `member_key_at`/`member_type_at` fall back to a placeholder key
+         // and type for a type with no members, so the substituted report is well formed either way.
+         constexpr size_t at = bad < member_count<T>() ? bad : 0;
+         if constexpr (bad == member_count<T>()) {
+            return true;
+         }
+         else if constexpr (Op == operation::serialize) {
+            return unsupported_writer<T, Format, at, member_key_at<T, at>(), member_type_at<T, at>()>::value;
+         }
+         else {
+            return unsupported_reader<T, Format, at, member_key_at<T, at>(), member_type_at<T, at>()>::value;
+         }
+      }();
+
+      // The names a format's object writer and reader ask for, as the first statement of `op()`.
+      // Nothing enforces that: a format that never asks keeps the old error from inside its member
+      // loop, and one that emits some members itself declares them with `writer_emits_member_inline`
+      // above. `docs/compile-time-diagnostics.md` carries the table of formats and the detail.
+      template <uint32_t Format, class T>
+      inline constexpr bool writable_members = object_members_supported<operation::serialize, Format, T>;
+
+      template <uint32_t Format, class T>
+      inline constexpr bool readable_members = object_members_supported<operation::parse, Format, T>;
+   }
 
    // Check if a custom_t setter (From) accepts a nullable type (read side).
    // Complement of custom_getter_returns_nullable which checks the To/getter (write side).
@@ -3719,6 +3991,179 @@ namespace glz
 
    template <is_variant T>
    inline constexpr bool adjacently_tagged_v = variant_tagging_v<T> == variant_tagging_kind::adjacent;
+
+   namespace detail
+   {
+      // Only its address matters: it gives each type an identity that can be compared in a constant
+      // expression, so comparing two alternatives instantiates nothing per pair. Variants can be wide.
+      template <class T>
+      inline constexpr char variant_member_type_id{};
+
+      struct variant_member_shape
+      {
+         sv key{};
+         const void* type{};
+      };
+
+      struct variant_member_shape_key_less
+      {
+         constexpr bool operator()(const variant_member_shape& a, const variant_member_shape& b) const noexcept
+         {
+            return a.key < b.key;
+         }
+      };
+
+      template <class X>
+      inline constexpr auto variant_member_shapes = []<size_t... I>(std::index_sequence<I...>) {
+         std::array<variant_member_shape, sizeof...(I)> shapes{
+            variant_member_shape{reflect<X>::keys[I], &variant_member_type_id<field_t<X, I>>}...};
+         // Sorted by key once per type, so comparing two alternatives is a single linear pass.
+         std::sort(shapes.data(), shapes.data() + shapes.size(), variant_member_shape_key_less{});
+         return shapes;
+      }(std::make_index_sequence<reflect<X>::size>{});
+
+      struct variant_alternative_shape
+      {
+         const variant_member_shape* members{};
+         size_t size{};
+         uint64_t keys_hash{};
+         bool keyed{}; // false for anything without a compile-time key set, which says nothing here
+
+         // Members are sorted by key, so member order in the declaration does not matter. Type identities
+         // are compared first: they are a pointer comparison and reject same-key, different-type pairs at
+         // the first differing member. Keys are compared only for a pair that already matches on types.
+         constexpr bool operator==(const variant_alternative_shape& other) const noexcept
+         {
+            if (not keyed || not other.keyed || size != other.size || keys_hash != other.keys_hash) {
+               return false;
+            }
+            for (size_t i = 0; i < size; ++i) {
+               if (members[i].type != other.members[i].type) {
+                  return false;
+               }
+            }
+            for (size_t i = 0; i < size; ++i) {
+               if (members[i].key != other.members[i].key) {
+                  return false;
+               }
+            }
+            return true;
+         }
+      };
+
+      template <class V>
+      inline constexpr bool variant_alternative_is_keyed =
+         (glaze_object_t<variant_alternative_object_t<V>> || reflectable<variant_alternative_object_t<V>>) &&
+         not custom_read<V> && not custom_read<variant_alternative_object_t<V>>;
+
+      // A commutative hash of an alternative's key set, shared by every variant the alternative is in.
+      template <class V>
+      consteval uint64_t variant_alternative_keys_hash()
+      {
+         uint64_t sum = 0;
+         if constexpr (variant_alternative_is_keyed<V>) {
+            using X = variant_alternative_object_t<V>;
+            for (size_t i = 0; i < reflect<X>::size; ++i) {
+               uint64_t h = 0xCBF29CE484222325ull;
+               for (const char c : sv{reflect<X>::keys[i]}) {
+                  h = (h ^ uint8_t(c)) * 0x100000001B3ull;
+               }
+               sum += h;
+            }
+         }
+         return sum;
+      }
+
+      template <class V>
+      inline constexpr uint64_t variant_alternative_keys_hash_v = variant_alternative_keys_hash<V>();
+
+      template <class V>
+      consteval variant_alternative_shape shape_of_variant_alternative()
+      {
+         if constexpr (variant_alternative_is_keyed<V>) {
+            using X = variant_alternative_object_t<V>;
+            return {variant_member_shapes<X>.data(), variant_member_shapes<X>.size(),
+                    variant_alternative_keys_hash_v<V>, true};
+         }
+         else {
+            return {};
+         }
+      }
+
+      // Whether two alternatives might have the same key set. Almost no variant has such a pair, and
+      // this spares those the member by member comparison.
+      template <is_variant T>
+      consteval bool variant_alternatives_may_share_keys()
+      {
+         constexpr size_t N = std::variant_size_v<T>;
+         return []<size_t... I>(std::index_sequence<I...>) {
+            const std::array<bool, N> keyed{
+               variant_alternative_is_keyed<std::remove_cvref_t<std::variant_alternative_t<I, T>>>...};
+            const std::array<uint64_t, N> hashes{
+               variant_alternative_keys_hash_v<std::remove_cvref_t<std::variant_alternative_t<I, T>>>...};
+            for (size_t i = 0; i < N; ++i) {
+               for (size_t j = i + 1; keyed[i] && j < N; ++j) {
+                  if (keyed[j] && hashes[i] == hashes[j]) {
+                     return true;
+                  }
+               }
+            }
+            return false;
+         }(std::make_index_sequence<N>{});
+      }
+
+      // Instantiated only to fail, so the compiler's instantiation backtrace names the two alternatives.
+      template <class Variant, class First, class Second>
+      struct variant_alternatives_are_indistinguishable : std::false_type
+      {};
+   }
+
+   // The first two alternatives of an undiscriminated variant that have the same keys holding the same
+   // types, if there are any. Nothing in a document can separate such a pair, in any format: every read
+   // lands on the first, whichever of them was written. Alternatives that share keys but not their types
+   // do not count, since their values can still differ, and some readers do try them in turn.
+   template <is_variant T>
+   struct variant_indistinguishable_alternatives
+   {
+      static constexpr size_t size = std::variant_size_v<T>;
+
+      static constexpr auto pair = [] {
+         std::pair<size_t, size_t> result{size, size};
+         // A discriminator tells any alternatives apart, and most variants have nothing to compare.
+         constexpr bool compare = [] {
+            if constexpr (tag_v<T>.empty()) {
+               return detail::variant_alternatives_may_share_keys<T>();
+            }
+            else {
+               return false;
+            }
+         }();
+         if constexpr (compare) {
+            const auto shapes = []<size_t... I>(std::index_sequence<I...>) {
+               return std::array<detail::variant_alternative_shape, size>{
+                  detail::shape_of_variant_alternative<std::remove_cvref_t<std::variant_alternative_t<I, T>>>()...};
+            }(std::make_index_sequence<size>{});
+            for (size_t i = 0; i < size; ++i) {
+               for (size_t j = i + 1; j < size; ++j) {
+                  if (shapes[i] == shapes[j]) {
+                     result = {i, j};
+                     return result;
+                  }
+               }
+            }
+         }
+         return result;
+      }();
+
+      static constexpr bool found = pair.first != size;
+
+      // Clamped so the types below are always nameable; they are only reported when found.
+      using first = std::variant_alternative_t<found ? pair.first : 0, T>;
+      using second = std::variant_alternative_t<found ? pair.second : 0, T>;
+   };
+
+   template <is_variant T>
+   inline constexpr bool has_indistinguishable_alternatives_v = variant_indistinguishable_alternatives<T>::found;
 
    // The kinds of self-describing value a MessagePack or CBOR reader for a type accepts, with
    // conversions allowed. Undeclared variant resolution uses them to find the alternatives that can

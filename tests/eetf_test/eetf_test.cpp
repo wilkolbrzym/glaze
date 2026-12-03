@@ -104,6 +104,26 @@ struct glz::meta<atom_rw>
 static_assert(glz::write_supported<my_struct_meta, glz::EETF>);
 static_assert(glz::read_supported<my_struct_meta, glz::EETF>);
 
+// A const member whose type has no reader: `parse<EETF>` skips a const member instead of reading
+// into it, so the member check must not report it. The reader declares that behaviour through
+// `detail::reader_skips_const<EETF>` in `eetf/read.hpp`.
+class EetfOpaque
+{
+   [[maybe_unused]] int value{};
+
+public:
+   static constexpr bool glaze_reflect = false;
+   EetfOpaque() = default;
+};
+
+struct WithConstMember
+{
+   int a{};
+   const EetfOpaque o{};
+};
+
+static_assert(glz::detail::readable_members<glz::EETF, WithConstMember>);
+
 namespace
 {
 
@@ -321,6 +341,26 @@ suite etf_tests = [] {
       std::string json{};
       expect(!glz::eetf_to_json(buffer, json));
       expect(json == R"([1.2,3.4,5.6])") << json;
+   };
+
+   "truncated string term into a byte sequence"_test = [] {
+      // ERL_STRING_EXT "abc" with the buffer ending one byte early, inside a larger allocation the
+      // way a frame cut out of a receive buffer would be. decode_token fails on it, and its scratch
+      // string is then one byte longer than the sequence it would be copied into.
+      const std::array<char, 7> storage{char(glz::eetf_magic_version), char(ERL_STRING_EXT), 0, 3, 'a', 'b', 'c'};
+      const std::string_view truncated{storage.data(), storage.size() - 1};
+
+      // Under AddressSanitizer the overrun shows as a heap-buffer-overflow WRITE.
+      std::vector<std::uint8_t> bytes{};
+      expect(glz::read_term(bytes, truncated).ec == glz::error_code::unexpected_end);
+
+      struct
+      {
+         std::array<std::uint8_t, 3> bytes{};
+         std::uint8_t next = 0x55;
+      } fixed{};
+      expect(glz::read_term(fixed.bytes, truncated).ec == glz::error_code::unexpected_end);
+      expect(fixed.next == 0x55) << "the read wrote past the end of the array";
    };
 };
 
